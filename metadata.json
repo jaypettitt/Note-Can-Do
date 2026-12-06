@@ -1,0 +1,6 @@
+{
+  "name": "Draftline",
+  "description": "A lean, open-standard pageless document editor with nested tabs, cascading checkboxes, and context- and leverage-driven task collation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

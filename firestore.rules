@@ -1,0 +1,187 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidClientId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTagList(list, maxLen) {
+      return list is list
+        && list.size() <= maxLen
+        && (list.size() == 0 || (list[0] is string && list[0].size() >= 1 && list[0].size() <= 64));
+    }
+
+    function isValidTabMeta(meta) {
+      return meta is map
+        && meta.keys().hasAll(['tags', 'links'])
+        && meta.keys().hasOnly([
+          'tags', 'links', 'color',
+          'archivedAt', 'archivedFromParentId', 'archivedFromPath', 'history'
+        ])
+        && isValidTagList(meta.tags, 100)
+        && meta.links is list
+        && meta.links.size() <= 50
+        && (meta.links.size() == 0 || meta.links[0] is map)
+        && (!('color' in meta) || (meta.color is string && meta.color.size() == 7 && meta.color.matches('^#[0-9A-Fa-f]{6}$')))
+        && (!('archivedAt' in meta) || (meta.archivedAt is string && meta.archivedAt.size() <= 40))
+        && (!('archivedFromParentId' in meta) || meta.archivedFromParentId == null || isValidId(meta.archivedFromParentId))
+        && (!('archivedFromPath' in meta) || (meta.archivedFromPath is string && meta.archivedFromPath.size() <= 300))
+        && (!('history' in meta) || (meta.history is list && meta.history.size() <= 30 && (meta.history.size() == 0 || meta.history[0] is map)));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidWorkspaceMeta(data, userId) {
+      return data.keys().hasAll(['ownerId', 'version', 'tags', 'updatedByClientId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'version', 'tags', 'updatedByClientId', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && data.version is int
+        && data.version == 2
+        && isValidTagList(data.tags, 500)
+        && isValidClientId(data.updatedByClientId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDocTab(data, userId, tabId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'parentId', 'title', 'order',
+          'isRootDoc', 'isQuickTab', 'collapsed', 'meta', 'blocks',
+          'tabCreatedAt', 'tabUpdatedAt', 'updatedByClientId', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'parentId', 'title', 'order',
+          'isRootDoc', 'isQuickTab', 'collapsed', 'meta', 'blocks',
+          'tabCreatedAt', 'tabUpdatedAt', 'updatedByClientId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == tabId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.ownerId == userId
+        && (data.parentId == null || isValidId(data.parentId))
+        && data.title is string
+        && data.title.size() <= 300
+        && (data.order is int || data.order is float)
+        && data.isRootDoc is bool
+        && data.isQuickTab is bool
+        && data.collapsed is bool
+        && isValidTabMeta(data.meta)
+        && data.blocks is list
+        && data.blocks.size() <= 1000
+        && (data.blocks.size() == 0 || data.blocks[0] is map)
+        && data.tabCreatedAt is string
+        && data.tabCreatedAt.size() <= 32
+        && data.tabUpdatedAt is string
+        && data.tabUpdatedAt.size() <= 32
+        && isValidClientId(data.updatedByClientId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection 1: User-private workspace metadata (/users/{userId}/workspace/meta) ---
+    match /users/{userId}/workspace/{docId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'meta'
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'meta'
+        && isValidWorkspaceMeta(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'meta'
+        && isValidWorkspaceMeta(incoming(), userId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().version == existing().version
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['tags', 'updatedByClientId', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && docId == 'meta'
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection 2: User-private document tabs (/users/{userId}/tabs/{tabId}) ---
+    match /users/{userId}/tabs/{tabId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(tabId)
+        && (resource == null || existing().ownerId == request.auth.uid);
+
+      allow list: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(tabId)
+        && isValidDocTab(incoming(), userId, tabId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(tabId)
+        && isValidDocTab(incoming(), userId, tabId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().tabCreatedAt == existing().tabCreatedAt
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'parentId', 'title', 'order', 'isRootDoc', 'isQuickTab',
+          'collapsed', 'meta', 'blocks', 'tabUpdatedAt',
+          'updatedByClientId', 'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(tabId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}

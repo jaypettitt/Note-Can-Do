@@ -1,0 +1,167 @@
+{
+  "entities": {
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "User-private Draftline workspace metadata storing schema version and saved tag vocabulary.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the workspace owner (immutable)."
+        },
+        "version": {
+          "type": "integer",
+          "enum": [2],
+          "description": "Draftline workspace schema version (always 2)."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Saved workspace tag vocabulary (bounded to 500 tags, each <= 64 chars)."
+        },
+        "updatedByClientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Ephemeral client session ID that wrote the latest change."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the workspace record was created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest workspace metadata update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "version",
+        "tags",
+        "updatedByClientId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DocTabRecord": {
+      "title": "DocTabRecord",
+      "description": "A single Draftline document tab stored with native Maps and Lists under the owner's private tabs collection.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document tab ID matching the Firestore document ID (immutable)."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the tab owner (immutable)."
+        },
+        "parentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional parent tab ID, or null for root tabs."
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Document tab title."
+        },
+        "order": {
+          "type": "number",
+          "description": "Ordering weight among sibling tabs."
+        },
+        "isRootDoc": {
+          "type": "boolean",
+          "description": "Whether this tab is the root Home document."
+        },
+        "isQuickTab": {
+          "type": "boolean",
+          "description": "Whether this tab is marked as a Quick Capture tab."
+        },
+        "collapsed": {
+          "type": "boolean",
+          "description": "Whether nested sub-tabs are collapsed in the sidebar."
+        },
+        "meta": {
+          "type": "object",
+          "description": "Note metadata map containing tags (<= 100), links (<= 50), optional hex color, optional archive metadata (archivedAt <= 40 chars, archivedFromParentId, archivedFromPath <= 300 chars), and optional reverse-delta version history (<= 30 native maps)."
+        },
+        "blocks": {
+          "type": "array",
+          "description": "Ordered list of document content blocks (<= 1000 native maps)."
+        },
+        "tabCreatedAt": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "ISO calendar date string when the tab was created (immutable)."
+        },
+        "tabUpdatedAt": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "ISO calendar date string when the tab was last updated."
+        },
+        "updatedByClientId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Ephemeral client session ID that wrote the latest change."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this cloud tab document was created (immutable)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "parentId",
+        "title",
+        "order",
+        "isRootDoc",
+        "isQuickTab",
+        "collapsed",
+        "meta",
+        "blocks",
+        "tabCreatedAt",
+        "tabUpdatedAt",
+        "updatedByClientId",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/workspace/{docId}": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceMeta"
+      },
+      "description": "Single workspace metadata document ('meta') per authenticated user."
+    },
+    "/users/{userId}/tabs/{tabId}": {
+      "schema": {
+        "$ref": "#/entities/DocTabRecord"
+      },
+      "description": "User-private collection of Draftline document tabs synced in real time across devices."
+    }
+  }
+}
