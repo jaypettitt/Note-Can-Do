@@ -33,7 +33,30 @@ export interface DocSidebarProps {
   onOpenPortability: () => void;
   onResetSample: () => void;
   onClearWorkspace: () => void;
+  editorVariant?: EditorVariantId;
+  onSelectEditorVariant?: (variant: EditorVariantId) => void;
 }
+
+export type EditorVariantId = 'blocks' | 'folio';
+
+export const EDITOR_VARIANTS: readonly {
+  id: EditorVariantId;
+  label: string;
+  description: string;
+}[] = [
+  {
+    id: 'blocks',
+    label: 'Blocks',
+    description:
+      'Original per-block Note Can Do editor with slash commands and inline preview.',
+  },
+  {
+    id: 'folio',
+    label: 'Folio',
+    description:
+      'Modular Tiptap/ProseMirror rich-text editor with cross-block selection, WYSIWYG formatting, and smart phrase dragging.',
+  },
+] as const;
 
 export type SidebarVariantId = 'classic' | 'current';
 

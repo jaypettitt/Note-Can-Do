@@ -7,7 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
 import { ChevronRight, Cloud, ListChecks, Menu, Undo2, X } from 'lucide-react';
 import { DeleteTabModal } from './components/DeleteTabModal';
-import { DocSidebar } from './components/DocSidebar';
+import { DocSidebar, type EditorVariantId } from './components/DocSidebar';
 import { DocumentEditor } from './components/DocumentEditor';
 import { DriveSyncModal } from './components/DriveSyncModal';
 import {
@@ -35,6 +35,18 @@ interface UndoToastState {
   id: number;
   message: string;
   showUndo: boolean;
+}
+
+const EDITOR_VARIANT_STORAGE_KEY = 'draftline_editor_variant_v1';
+
+function loadInitialEditorVariant(): EditorVariantId {
+  try {
+    const saved = window.localStorage.getItem(EDITOR_VARIANT_STORAGE_KEY);
+    if (saved === 'blocks' || saved === 'folio') return saved;
+  } catch {
+    // Ignore storage read restrictions
+  }
+  return 'blocks';
 }
 
 export default function App() {
@@ -88,6 +100,17 @@ export default function App() {
     null,
   );
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
+  const [editorVariant, setEditorVariant] = useState<EditorVariantId>(() =>
+    loadInitialEditorVariant(),
+  );
+  const handleSelectEditorVariant = useCallback((next: EditorVariantId) => {
+    setEditorVariant(next);
+    try {
+      window.localStorage.setItem(EDITOR_VARIANT_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage write restrictions
+    }
+  }, []);
   const [portabilityOpen, setPortabilityOpen] = useState(false);
   const [driveModalOpen, setDriveModalOpen] = useState(false);
   const [driveUser, setDriveUser] = useState<User | null>(null);
@@ -448,6 +471,8 @@ export default function App() {
           setActiveTabId('tab_root');
           showToast('Cleared workspace to a blank note.', true);
         }}
+        editorVariant={editorVariant}
+        onSelectEditorVariant={handleSelectEditorVariant}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -559,6 +584,7 @@ export default function App() {
               onJumpToTab={handleSelectTab}
               onJumpToBlock={handleJumpToBlock}
               onCreateSubNote={handleCreateSubNoteFromLink}
+              editorVariant={editorVariant}
             />
           )}
         </main>

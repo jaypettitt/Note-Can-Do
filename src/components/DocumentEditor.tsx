@@ -52,6 +52,8 @@ import type {
 } from '../types/doc';
 import { EditorBlockRow } from './editor/EditorBlockRow';
 import { RelatedTasksSection } from './editor/RelatedTasksSection';
+import { FolioNoteBody } from './editor/folioAdapter/FolioNoteBody';
+import type { EditorVariantId } from './sidebar/types';
 import {
   SLASH_COMMANDS,
   applyParagraphMarkdownTrigger,
@@ -114,6 +116,7 @@ interface DocumentEditorProps {
     title: string,
     openAfter?: boolean,
   ) => void;
+  editorVariant?: EditorVariantId;
 }
 
 export function DocumentEditor({
@@ -146,6 +149,7 @@ export function DocumentEditor({
   onJumpToTab,
   onJumpToBlock,
   onCreateSubNote,
+  editorVariant = 'blocks',
 }: DocumentEditorProps) {
   const [focusedBlockId, setFocusedBlockId] = useState<string | null>(null);
   const [isTitleFocused, setIsTitleFocused] = useState(false);
@@ -1358,123 +1362,152 @@ export function DocumentEditor({
         )}
 
         {/* Clean Pageless Writing Stream */}
-        <div className="space-y-1 min-h-[55vh]">
-          {tab.blocks.map((block, index) => (
-            <EditorBlockRow
-              key={block.id}
+        {editorVariant === 'folio' && !isInsideArchive ? (
+          <div className="min-h-[55vh]">
+            <FolioNoteBody
               tab={tab}
-              block={block}
-              index={index}
               allTabs={allTabs}
               allTags={allTags}
               allCollatedTasks={allCollatedTasks}
-              collated={collatedByBlockId.get(block.id)}
-              isFocused={focusedBlockId === block.id}
-              isHighlighted={highlightedBlockId === block.id}
-              isBlockDragging={draggingBlockIds.has(block.id)}
-              blockDropPos={
-                blockDropIndicator?.targetBlockId === block.id
-                  ? blockDropIndicator.position
-                  : null
+              collatedByBlockId={collatedByBlockId}
+              highlightedBlockId={highlightedBlockId}
+              canCreateSubNote={
+                Boolean(onCreateSubNote) &&
+                !isArchiveRoot &&
+                !isCompletedTasksRoot
               }
-              setRowRef={(el) => {
-                blockRowRefs.current[block.id] = el;
-              }}
-              setTextareaRef={(el) => {
-                inputRefs.current[block.id] = el;
-              }}
-              onFocusBlock={focusBlock}
-              onSetFocusedBlockId={setFocusedBlockId}
-              onBlurBlock={(id) =>
-                setFocusedBlockId((cur) => (cur === id ? null : cur))
-              }
-              onTextChange={handleTextChange}
-              onKeyDown={handleKeyDown}
-              onApplySlashCommand={applySlashCommand}
-              onInsertInternalLink={insertInternalLink}
-              onCreateSubNoteLink={
-                onCreateSubNote && !isArchiveRoot && !isCompletedTasksRoot
-                  ? createAndInsertSubNoteLink
-                  : undefined
-              }
-              onCreateSubNoteFromUnresolved={
-                onCreateSubNote && !isArchiveRoot && !isCompletedTasksRoot
-                  ? (title) => onCreateSubNote(tab.id, title, true)
-                  : undefined
-              }
-              onAttachInlineTag={attachInlineTag}
-              onRemoveDirectTag={removeDirectTag}
-              onRemoveBlock={removeBlockSafely}
-              onRenameHub={(blockId, nextTitle) =>
-                onUpdateBlocks(tab.id, (blocks) =>
-                  blocks.map((b) =>
-                    b.id === blockId ? { ...b, text: nextTitle } : b,
-                  ),
-                )
-              }
-              onUpdateTaskHubConfig={onUpdateTaskHubConfig}
+              onUpdateBlocks={onUpdateBlocks}
               onToggleTask={onToggleTask}
               onTogglePinTask={onTogglePinTask}
               onResetChecklist={onResetChecklist}
               onOpenBlockMeta={onOpenBlockMeta}
+              onUpdateTaskHubConfig={onUpdateTaskHubConfig}
               onJumpToTab={onJumpToTab}
               onJumpToBlock={onJumpToBlock}
-              onBlockDragStart={handleBlockDragStart}
-              onBlockDragEnd={handleBlockDragEnd}
-              onBlockDragOver={handleBlockDragOver}
-              onBlockDragLeave={handleBlockDragLeave}
-              onBlockDrop={handleBlockDrop}
-              onRestoreArchivedTask={
-                isInsideArchive ? onRestoreArchivedTask : undefined
-              }
-              onRestoreArchivedSection={
-                isInsideArchive ? onRestoreArchivedSection : undefined
-              }
+              onCreateSubNote={onCreateSubNote}
             />
-          ))}
-        </div>
+          </div>
+        ) : (
+          <>
+            <div className="space-y-1 min-h-[55vh]">
+              {tab.blocks.map((block, index) => (
+                <EditorBlockRow
+                  key={block.id}
+                  tab={tab}
+                  block={block}
+                  index={index}
+                  allTabs={allTabs}
+                  allTags={allTags}
+                  allCollatedTasks={allCollatedTasks}
+                  collated={collatedByBlockId.get(block.id)}
+                  isFocused={focusedBlockId === block.id}
+                  isHighlighted={highlightedBlockId === block.id}
+                  isBlockDragging={draggingBlockIds.has(block.id)}
+                  blockDropPos={
+                    blockDropIndicator?.targetBlockId === block.id
+                      ? blockDropIndicator.position
+                      : null
+                  }
+                  setRowRef={(el) => {
+                    blockRowRefs.current[block.id] = el;
+                  }}
+                  setTextareaRef={(el) => {
+                    inputRefs.current[block.id] = el;
+                  }}
+                  onFocusBlock={focusBlock}
+                  onSetFocusedBlockId={setFocusedBlockId}
+                  onBlurBlock={(id) =>
+                    setFocusedBlockId((cur) => (cur === id ? null : cur))
+                  }
+                  onTextChange={handleTextChange}
+                  onKeyDown={handleKeyDown}
+                  onApplySlashCommand={applySlashCommand}
+                  onInsertInternalLink={insertInternalLink}
+                  onCreateSubNoteLink={
+                    onCreateSubNote && !isArchiveRoot && !isCompletedTasksRoot
+                      ? createAndInsertSubNoteLink
+                      : undefined
+                  }
+                  onCreateSubNoteFromUnresolved={
+                    onCreateSubNote && !isArchiveRoot && !isCompletedTasksRoot
+                      ? (title) => onCreateSubNote(tab.id, title, true)
+                      : undefined
+                  }
+                  onAttachInlineTag={attachInlineTag}
+                  onRemoveDirectTag={removeDirectTag}
+                  onRemoveBlock={removeBlockSafely}
+                  onRenameHub={(blockId, nextTitle) =>
+                    onUpdateBlocks(tab.id, (blocks) =>
+                      blocks.map((b) =>
+                        b.id === blockId ? { ...b, text: nextTitle } : b,
+                      ),
+                    )
+                  }
+                  onUpdateTaskHubConfig={onUpdateTaskHubConfig}
+                  onToggleTask={onToggleTask}
+                  onTogglePinTask={onTogglePinTask}
+                  onResetChecklist={onResetChecklist}
+                  onOpenBlockMeta={onOpenBlockMeta}
+                  onJumpToTab={onJumpToTab}
+                  onJumpToBlock={onJumpToBlock}
+                  onBlockDragStart={handleBlockDragStart}
+                  onBlockDragEnd={handleBlockDragEnd}
+                  onBlockDragOver={handleBlockDragOver}
+                  onBlockDragLeave={handleBlockDragLeave}
+                  onBlockDrop={handleBlockDrop}
+                  onRestoreArchivedTask={
+                    isInsideArchive ? onRestoreArchivedTask : undefined
+                  }
+                  onRestoreArchivedSection={
+                    isInsideArchive ? onRestoreArchivedSection : undefined
+                  }
+                />
+              ))}
+            </div>
 
-        {/* Quiet bottom append controls */}
-        <div className="mt-8 pt-4 border-t border-[#F3F4F6] flex flex-wrap items-center gap-3 text-xs text-[#6B7280]">
-          <button
-            type="button"
-            onClick={() => appendNewBlock('task')}
-            className="hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
-          >
-            + {en.editor.addTaskBlock}
-          </button>
-          <span className="text-[#D1D5DB]" aria-hidden="true">
-            ·
-          </span>
-          <button
-            type="button"
-            onClick={() => appendNewBlock('heading2')}
-            className="hover:text-[#111827] transition-colors whitespace-nowrap"
-          >
-            + {en.editor.addHeading}
-          </button>
-          <span className="text-[#D1D5DB]" aria-hidden="true">
-            ·
-          </span>
-          <button
-            type="button"
-            onClick={() => appendNewBlock('task-hub')}
-            className="inline-flex items-center gap-1 hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
-          >
-            <ListChecks className="h-3.5 w-3.5" />
-            <span>+ {en.editor.addTaskHub}</span>
-          </button>
-          <span className="text-[#D1D5DB]" aria-hidden="true">
-            ·
-          </span>
-          <button
-            type="button"
-            onClick={() => appendNewBlock('paragraph')}
-            className="hover:text-[#111827] transition-colors whitespace-nowrap"
-          >
-            + {en.editor.addParagraph}
-          </button>
-        </div>
+            {/* Quiet bottom append controls */}
+            <div className="mt-8 pt-4 border-t border-[#F3F4F6] flex flex-wrap items-center gap-3 text-xs text-[#6B7280]">
+              <button
+                type="button"
+                onClick={() => appendNewBlock('task')}
+                className="hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
+              >
+                + {en.editor.addTaskBlock}
+              </button>
+              <span className="text-[#D1D5DB]" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => appendNewBlock('heading2')}
+                className="hover:text-[#111827] transition-colors whitespace-nowrap"
+              >
+                + {en.editor.addHeading}
+              </button>
+              <span className="text-[#D1D5DB]" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => appendNewBlock('task-hub')}
+                className="inline-flex items-center gap-1 hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
+              >
+                <ListChecks className="h-3.5 w-3.5" />
+                <span>+ {en.editor.addTaskHub}</span>
+              </button>
+              <span className="text-[#D1D5DB]" aria-hidden="true">
+                ·
+              </span>
+              <button
+                type="button"
+                onClick={() => appendNewBlock('paragraph')}
+                className="hover:text-[#111827] transition-colors whitespace-nowrap"
+              >
+                + {en.editor.addParagraph}
+              </button>
+            </div>
+          </>
+        )}
 
         {/* Collapsed-by-default bridged tasks note */}
         <RelatedTasksSection

@@ -5,11 +5,12 @@ import { SidebarVariantSwitcher } from './sidebar/SidebarVariantSwitcher';
 import {
   SIDEBAR_VARIANTS,
   type DocSidebarProps,
+  type EditorVariantId,
   type SidebarVariantId,
   type SidebarVariantProps,
 } from './sidebar/types';
 
-export type { DocSidebarProps, SidebarVariantId };
+export type { DocSidebarProps, EditorVariantId, SidebarVariantId };
 
 const VARIANT_STORAGE_KEY = 'draftline_sidebar_variant_v1';
 
@@ -57,6 +58,8 @@ export function DocSidebar(props: DocSidebarProps) {
         <SidebarVariantSwitcher
           activeVariant={activeVariant}
           onSelectVariant={handleSelectVariant}
+          editorVariant={props.editorVariant}
+          onSelectEditorVariant={props.onSelectEditorVariant}
         />
       }
     />
