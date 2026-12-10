@@ -25,6 +25,15 @@ function PreviewBlock({ block }: { block: DocBlock }) {
     return <hr className="my-2 border-slate-200" />;
   }
 
+  if (block.type === 'image-gallery') {
+    const count = block.images?.length ?? 0;
+    return (
+      <div className="my-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">
+        Image collage ({count} {count === 1 ? 'image' : 'images'})
+      </div>
+    );
+  }
+
   if (block.type === 'task-hub') {
     return (
       <div className="my-2 rounded border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500">

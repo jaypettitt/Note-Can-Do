@@ -22,6 +22,7 @@ export const NcdBlockIdentity = Extension.create({
           'codeBlock',
           'horizontalRule',
           'listItem',
+          'imageGallery',
         ],
         attributes: {
           blockId: {

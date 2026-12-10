@@ -1,11 +1,14 @@
 import { Extension } from '@tiptap/core';
 import { Fragment, Node as PMNode, Schema } from '@tiptap/pm/model';
 import { Plugin, PluginKey, TextSelection } from '@tiptap/pm/state';
-import type { EditorView } from '@tiptap/pm/view';
+import { EditorView } from '@tiptap/pm/view';
+import { type ImageStorageAdapter, defaultImageAdapter } from './imageStore';
+import { looksLikeMarkdown, markdownToHtml } from './markdown';
 
 export interface SmartInlineDropOptions {
   isSmartSpacingEnabled: () => boolean;
   onSmartDropFeedback?: (message: string) => void;
+  getImageAdapter?: () => ImageStorageAdapter;
 }
 
 interface InternalDragState {
@@ -17,7 +20,7 @@ interface InternalDragState {
 const isWordChar = (ch: string) => /[\p{L}\p{N}]/u.test(ch);
 const isNoSpaceScript = (ch: string) =>
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}]/u.test(
-    ch,
+    ch
   );
 const isOpenPunct = (ch: string) => /[(\[{"'“‘«「『（【《—–]/.test(ch);
 const isClosePunct = (ch: string) =>
@@ -29,11 +32,12 @@ function trimLeadingSpace(fragment: Fragment, schema: Schema): Fragment {
   if (!first || !first.isText || !first.text) return fragment;
   const trimmed = first.text.replace(/^ +/, '');
   if (trimmed === first.text) return fragment;
+
   const nodes: PMNode[] = [];
   if (trimmed.length > 0) {
     nodes.push(schema.text(trimmed, first.marks));
   }
-  for (let i = 1; i < fragment.childCount; i += 1) {
+  for (let i = 1; i < fragment.childCount; i++) {
     nodes.push(fragment.child(i));
   }
   return Fragment.fromArray(nodes);
@@ -45,8 +49,9 @@ function trimTrailingSpace(fragment: Fragment, schema: Schema): Fragment {
   if (!last || !last.isText || !last.text) return fragment;
   const trimmed = last.text.replace(/ +$/, '');
   if (trimmed === last.text) return fragment;
+
   const nodes: PMNode[] = [];
-  for (let i = 0; i < fragment.childCount - 1; i += 1) {
+  for (let i = 0; i < fragment.childCount - 1; i++) {
     nodes.push(fragment.child(i));
   }
   if (trimmed.length > 0) {
@@ -63,49 +68,6 @@ function getFragmentText(fragment: Fragment): string {
   return out;
 }
 
-/**
- * Pure helper computing whether leading/trailing spaces should be inserted
- * around a dragged inline phrase at its drop site. Exported for unit tests.
- */
-export function computeSmartDropSpacing(
-  dstPrevChar: string,
-  dstNextChar: string,
-  movedText: string,
-): { needLeadingSpace: boolean; needTrailingSpace: boolean } {
-  const dragFirst = movedText[0] ?? '';
-  const dragLast = movedText[movedText.length - 1] ?? '';
-
-  const skipLeadingForScript =
-    isNoSpaceScript(dstPrevChar) || isNoSpaceScript(dragFirst);
-  const skipTrailingForScript =
-    isNoSpaceScript(dstNextChar) || isNoSpaceScript(dragLast);
-
-  const needLeadingSpace =
-    !skipLeadingForScript &&
-    dstPrevChar !== '' &&
-    dstPrevChar !== ' ' &&
-    !isOpenPunct(dstPrevChar) &&
-    dragFirst !== ' ' &&
-    !isClosePunct(dragFirst);
-
-  const needTrailingSpace =
-    !skipTrailingForScript &&
-    dstNextChar !== '' &&
-    dstNextChar !== ' ' &&
-    !isClosePunct(dstNextChar) &&
-    dragLast !== ' ' &&
-    !isOpenPunct(dragLast) &&
-    (isWordChar(dragLast) || isClosePunct(dragLast));
-
-  return { needLeadingSpace, needTrailingSpace };
-}
-
-/**
- * Folio's SmartInlineDrop extension:
- * Allows dragging any highlighted inline selection to a new position in the
- * document while automatically tidying leftover double spaces at the source
- * and inserting natural single spaces at the destination in one atomic undo step.
- */
 export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
   name: 'smartInlineDrop',
 
@@ -113,32 +75,36 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
     return {
       isSmartSpacingEnabled: () => true,
       onSmartDropFeedback: undefined,
+      getImageAdapter: () => defaultImageAdapter,
     };
   },
 
   addProseMirrorPlugins() {
-    const options = this.options;
     let internalDrag: InternalDragState | null = null;
+    const options = this.options;
+    const editor = this.editor;
 
     return [
       new Plugin({
-        key: new PluginKey('folioSmartInlineDrop'),
+        key: new PluginKey('smartInlineDrop'),
         props: {
           handleDOMEvents: {
             dragstart(view: EditorView) {
-              const { from, to, empty } = view.state.selection;
-              if (empty) {
+              const sel = view.state.selection;
+              if (
+                sel instanceof TextSelection &&
+                !sel.empty &&
+                sel.$from.sameParent(sel.$to) &&
+                sel.$from.parent.isTextblock
+              ) {
+                internalDrag = {
+                  from: sel.from,
+                  to: sel.to,
+                  doc: view.state.doc,
+                };
+              } else {
                 internalDrag = null;
-                return false;
               }
-              const $from = view.state.doc.resolve(from);
-              const $to = view.state.doc.resolve(to);
-              // Only handle single-block inline text drags; let ProseMirror handle multi-block drags
-              if (!$from.sameParent($to) || !$from.parent.isTextblock) {
-                internalDrag = null;
-                return false;
-              }
-              internalDrag = { from, to, doc: view.state.doc };
               return false;
             },
             dragend() {
@@ -148,20 +114,19 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
           },
 
           handleDrop(view: EditorView, event: DragEvent, _slice, moved: boolean) {
-            if (!options.isSmartSpacingEnabled()) {
-              internalDrag = null;
-              return false;
-            }
-            if (!moved || !internalDrag) {
-              internalDrag = null;
-              return false;
-            }
-
-            const { from, to, doc: dragDoc } = internalDrag;
+            const drag = internalDrag;
             internalDrag = null;
 
-            const state = view.state;
-            if (state.doc !== dragDoc) return false;
+            if (
+              !options.isSmartSpacingEnabled() ||
+              view.composing ||
+              !drag ||
+              !moved ||
+              event.altKey ||
+              drag.doc !== view.state.doc
+            ) {
+              return false;
+            }
 
             const coords = view.posAtCoords({
               left: event.clientX,
@@ -170,26 +135,40 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
             if (!coords) return false;
 
             const dropPos = coords.pos;
-            // Dropping back inside the original selection is a no-op
-            if (dropPos >= from && dropPos <= to) return true;
+            const { from, to } = drag;
 
+            if (dropPos >= from && dropPos <= to) {
+              return true;
+            }
+
+            const state = view.state;
             const $drop = state.doc.resolve(dropPos);
-            if (!$drop.parent.isTextblock) return false;
+            if (!$drop.parent.isTextblock) {
+              return false;
+            }
 
             const rawSlice = state.doc.slice(from, to);
             let movedFragment = rawSlice.content;
+            if (
+              movedFragment.childCount === 1 &&
+              movedFragment.firstChild?.isTextblock
+            ) {
+              movedFragment = movedFragment.firstChild.content;
+            }
+
             movedFragment = trimLeadingSpace(movedFragment, state.schema);
             movedFragment = trimTrailingSpace(movedFragment, state.schema);
+
             const movedText = getFragmentText(movedFragment);
-            if (!movedText) return false;
+            if (!movedText.trim()) {
+              return false;
+            }
 
-            event.preventDefault();
-
-            // 1. Tidy surrounding whitespace at the source range before deleting
             const $srcFrom = state.doc.resolve(from);
             const $srcTo = state.doc.resolve(to);
             const srcBlockStart = $srcFrom.start();
             const srcBlockEnd = $srcTo.end();
+
             const srcPrevChar =
               from > srcBlockStart
                 ? state.doc.textBetween(from - 1, from, '')
@@ -199,6 +178,7 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
 
             let deleteFrom = from;
             let deleteTo = to;
+
             if (srcPrevChar === ' ' && srcNextChar === ' ') {
               deleteTo = to + 1;
             } else if (
@@ -213,11 +193,11 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
             const tr = state.tr;
             tr.delete(deleteFrom, deleteTo);
 
-            // 2. Map destination across the deletion and compute smart spacing
             const mappedDrop = tr.mapping.map(dropPos);
             const $dst = tr.doc.resolve(mappedDrop);
             const dstBlockStart = $dst.start();
             const dstBlockEnd = $dst.end();
+
             const dstPrevChar =
               mappedDrop > dstBlockStart
                 ? tr.doc.textBetween(mappedDrop - 1, mappedDrop, '')
@@ -227,8 +207,30 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
                 ? tr.doc.textBetween(mappedDrop, mappedDrop + 1, '')
                 : '';
 
-            const { needLeadingSpace, needTrailingSpace } =
-              computeSmartDropSpacing(dstPrevChar, dstNextChar, movedText);
+            const dragFirst = movedText[0] ?? '';
+            const dragLast = movedText[movedText.length - 1] ?? '';
+
+            const skipLeadingForScript =
+              isNoSpaceScript(dstPrevChar) || isNoSpaceScript(dragFirst);
+            const skipTrailingForScript =
+              isNoSpaceScript(dstNextChar) || isNoSpaceScript(dragLast);
+
+            const needLeadingSpace =
+              !skipLeadingForScript &&
+              dstPrevChar !== '' &&
+              dstPrevChar !== ' ' &&
+              !isOpenPunct(dstPrevChar) &&
+              dragFirst !== ' ' &&
+              !isClosePunct(dragFirst);
+
+            const needTrailingSpace =
+              !skipTrailingForScript &&
+              dstNextChar !== '' &&
+              dstNextChar !== ' ' &&
+              !isClosePunct(dstNextChar) &&
+              dragLast !== ' ' &&
+              !isOpenPunct(dragLast) &&
+              (isWordChar(dragLast) || isClosePunct(dragLast));
 
             const pieces: PMNode[] = [];
             if (needLeadingSpace) {
@@ -242,11 +244,11 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
             const insertFrag = Fragment.fromArray(pieces);
             tr.insert(mappedDrop, insertFrag);
 
-            // Keep the moved phrase highlighted (excluding auto-added spaces)
             const selStart = mappedDrop + (needLeadingSpace ? 1 : 0);
             const selEnd = selStart + movedFragment.size;
             tr.setSelection(TextSelection.create(tr.doc, selStart, selEnd));
             tr.scrollIntoView();
+
             view.dispatch(tr);
             view.focus();
 
@@ -258,6 +260,27 @@ export const SmartInlineDrop = Extension.create<SmartInlineDropOptions>({
               options.onSmartDropFeedback(`Moved “${preview}”`);
             }
 
+            return true;
+          },
+
+          handlePaste(view: EditorView, event: ClipboardEvent) {
+            const clipboard = event.clipboardData;
+            if (!clipboard) return false;
+
+            const html = clipboard.getData('text/html');
+            const text = clipboard.getData('text/plain');
+
+            if (html || !text || !looksLikeMarkdown(text)) {
+              return false;
+            }
+
+            if (view.state.selection.$from.parent.type.name === 'codeBlock') {
+              return false;
+            }
+
+            const adapter = options.getImageAdapter?.() ?? defaultImageAdapter;
+            const parsedHtml = markdownToHtml(text, adapter);
+            editor.commands.insertContent(parsedHtml);
             return true;
           },
         },

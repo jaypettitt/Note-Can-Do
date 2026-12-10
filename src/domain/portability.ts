@@ -89,6 +89,12 @@ export function exportTabToMarkdown(tab: DocTab, parentTitle?: string): string {
         lines.push(`<!-- task-hub: ${parts.join(' | ')}${label} -->`);
         break;
       }
+      case 'image-gallery': {
+        for (const img of block.images ?? []) {
+          lines.push(`![${img.alt || 'Image'}](${img.src})`);
+        }
+        break;
+      }
       case 'paragraph':
       default:
         lines.push(block.text);

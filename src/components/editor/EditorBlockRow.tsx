@@ -39,6 +39,7 @@ import type {
 } from '../../types/doc';
 import { EmbeddedTaskHub } from '../EmbeddedTaskHub';
 import { InlineRichText } from '../InlineRichText';
+import { ncdImageStore } from './folioAdapter/ncdImageAdapter';
 import {
   SLASH_COMMANDS,
   getInlineTagQuery,
@@ -200,6 +201,42 @@ export function EditorBlockRow({
 }: EditorBlockRowProps) {
   const isBlockDropTarget = blockDropPos !== null;
   const isBlockNestHighlight = blockDropPos === 'inside';
+
+  if (block.type === 'image-gallery') {
+    const imgs = block.images ?? [];
+    return (
+      <div
+        ref={setRowRef}
+        onDragOver={(e) => onBlockDragOver(e, block)}
+        onDragLeave={(e) => onBlockDragLeave(e, block.id)}
+        onDrop={(e) => onBlockDrop(e, block)}
+        className={`group/img relative my-2 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] p-3 ${isBlockDragging ? 'opacity-40' : ''}`}
+      >
+        <div className="mb-2 flex items-center justify-between text-xs text-[#6B7280]">
+          <span>
+            Image gallery ({imgs.length} {imgs.length === 1 ? 'image' : 'images'}) · Switch to Folio editor to edit collage
+          </span>
+          <button
+            type="button"
+            onClick={() => onRemoveBlock(block.id)}
+            className="rounded px-1.5 py-0.5 text-[11px] text-[#6B7280] hover:bg-[#E5E7EB] hover:text-[#111827]"
+          >
+            Remove
+          </button>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+          {imgs.map((img) => (
+            <img
+              key={img.id}
+              src={ncdImageStore.resolveSrc(img.src)}
+              alt={img.alt}
+              className="h-28 w-full rounded object-cover"
+            />
+          ))}
+        </div>
+      </div>
+    );
+  }
 
   if (block.type === 'task-hub') {
     return (

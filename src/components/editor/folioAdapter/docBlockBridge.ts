@@ -7,6 +7,7 @@ import {
 import type {
   BlockMetadata,
   DocBlock,
+  DocGalleryImage,
   TaskHubConfig,
 } from '../../../types/doc';
 
@@ -321,6 +322,15 @@ export function docBlocksToTiptap(blocks: DocBlock[]): JSONContent {
           },
         });
         break;
+      case 'image-gallery':
+        content.push({
+          type: 'imageGallery',
+          attrs: {
+            blockId: blk.id,
+            images: Array.isArray(blk.images) ? blk.images : [],
+          },
+        });
+        break;
       case 'paragraph':
       default:
         content.push({
@@ -543,6 +553,22 @@ export function tiptapToDocBlocks(
         });
         break;
       }
+      case 'imageGallery': {
+        const { id } = claimIdAndMeta(node.attrs?.blockId, undefined);
+        const rawImages = Array.isArray(node.attrs?.images)
+          ? (node.attrs.images as DocGalleryImage[])
+          : [];
+        if (rawImages.length > 0) {
+          out.push({
+            id,
+            type: 'image-gallery',
+            text: rawImages.map((img) => img.alt).filter(Boolean).join(', '),
+            indent: 0,
+            images: rawImages,
+          });
+        }
+        break;
+      }
       default: {
         // Gracefully preserve text from any unexpected node type
         const fallbackText = serializeTiptapInlineToMarkdown(node.content);
@@ -586,6 +612,7 @@ export function computeBlocksSignature(blocks: DocBlock[]): string {
       b.checked ?? false,
       b.meta ?? null,
       b.hubConfig ?? null,
+      b.images ?? null,
     ]),
   );
 }

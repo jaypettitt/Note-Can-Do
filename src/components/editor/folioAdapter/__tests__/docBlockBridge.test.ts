@@ -61,6 +61,26 @@ describe('docBlockBridge (DocBlock[] <-> Tiptap lossless round-trip)', () => {
           tags: ['shed'],
         }),
       },
+      {
+        id: 'gal1',
+        type: 'image-gallery',
+        text: 'Timber sketch, Site photo',
+        indent: 0,
+        images: [
+          {
+            id: 'img_1',
+            src: 'assets/timber-sketch.webp',
+            alt: 'Timber sketch',
+            aspectRatio: 1.5,
+          },
+          {
+            id: 'img_2',
+            src: 'https://example.com/site.jpg',
+            alt: 'Site photo',
+            aspectRatio: 1.3333,
+          },
+        ],
+      },
     ];
 
     const tiptapDoc = docBlocksToTiptap(original);
@@ -75,6 +95,7 @@ describe('docBlockBridge (DocBlock[] <-> Tiptap lossless round-trip)', () => {
       expect(roundTripped[i].checked).toBe(original[i].checked);
       expect(roundTripped[i].meta).toEqual(original[i].meta);
       expect(roundTripped[i].hubConfig).toEqual(original[i].hubConfig);
+      expect(roundTripped[i].images).toEqual(original[i].images);
     }
   });
 

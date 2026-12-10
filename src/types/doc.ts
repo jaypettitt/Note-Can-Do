@@ -9,7 +9,15 @@ export type BlockType =
   | 'code'
   | 'divider'
   | 'task'
-  | 'task-hub';
+  | 'task-hub'
+  | 'image-gallery';
+
+export interface DocGalleryImage {
+  id: string;
+  src: string;
+  alt: string;
+  aspectRatio: number;
+}
 
 export type TaskSortMode = 'salience' | 'tag-count' | 'tab-order';
 
@@ -78,6 +86,8 @@ export interface DocBlock {
   meta?: BlockMetadata;
   /** Configuration used when type === 'task-hub' */
   hubConfig?: TaskHubConfig;
+  /** Justified image gallery payload used when type === 'image-gallery' */
+  images?: DocGalleryImage[];
 }
 
 /**

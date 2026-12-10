@@ -1,66 +1,87 @@
-import { Extension } from '@tiptap/core';
-import { Fragment, type Node as PMNode } from '@tiptap/pm/model';
+import { Fragment, Node as PMNode } from '@tiptap/pm/model';
 import {
-  TextSelection,
   type EditorState,
+  TextSelection,
   type Transaction,
 } from '@tiptap/pm/state';
-import type { EditorView } from '@tiptap/pm/view';
+import { EditorView } from '@tiptap/pm/view';
 
-export const MAX_INDENT_LEVEL = 4;
+export type DraggableKind = 'block' | 'listItem' | 'taskItem' | 'flatIndent';
 
-export type DraggableKind = 'block' | 'listItem' | 'indentable';
-
-export type DropPlacement = 'before' | 'after' | 'inside';
+/**
+ * Schema-agnostic configuration for top-level blocks that represent hierarchy
+ * via a numeric indentation attribute (e.g. flat indented task lists or outliners)
+ * rather than nested ProseMirror wrapper lists.
+ */
+export interface FlatIndentConfig {
+  /**
+   * Returns a non-negative indentation level (0, 1, 2, …) if `node` participates
+   * in flat indentation, or `null` for ordinary blocks and nested lists.
+   */
+  getIndent: (node: PMNode) => number | null;
+  /**
+   * Returns a new copy of `node` with its indentation level updated to `nextIndent`
+   * while preserving all other attributes (IDs, metadata, checked state, etc.).
+   */
+  setIndent: (node: PMNode, nextIndent: number) => PMNode;
+  /** Maximum indentation depth allowed when nesting/shifting subtrees (default: 6). */
+  maxIndent?: number;
+  /**
+   * Optional predicate controlling whether contiguous flat-indented blocks
+   * belong to the same parent/descendant subtree. Defaults to matching
+   * `childNode.type.name === parentNode.type.name` (or `canNest` if provided).
+   */
+  canGroup?: (childNode: PMNode, parentNode: PMNode) => boolean;
+  /**
+   * Optional predicate controlling whether `sourceNode` may be nested `'inside'`
+   * `targetNode`. Defaults to `canGroup` (same `node.type.name`).
+   */
+  canNest?: (sourceNode: PMNode, targetNode: PMNode) => boolean;
+  /**
+   * Optional visual start-edge inset in pixels for a flat-indented block
+   * (applied from the left in LTR and from the right in RTL). When omitted,
+   * Folio reads the block DOM element's computed `padding-inline-start`
+   * (falling back to `padding-left` / `padding-right`), keeping grab handles,
+   * drop lines, and indent/outdent drag thresholds aligned with the row.
+   */
+  getIndentOffset?: (node: PMNode, dom: HTMLElement) => number;
+}
 
 export interface DraggableBlock {
-  kind: DraggableKind;
+  id: string;
   pos: number;
+  /** End position of this block including any nested list or contiguous flat-indented descendants. */
   endPos: number;
-  /** End position of this block plus any nested descendants (flat indentable subtree or nested listItem). */
-  subtreeEndPos: number;
-  /** Number of nodes moved when dragging this block (1 for single items, >1 for parent tasks with subtasks). */
-  subtreeCount: number;
+  /** End position of just this node itself (for flat-indented parents, excludes descendants). */
+  ownEndPos?: number;
   node: PMNode;
-  index: number;
-  /** Nesting depth (list depth for listItems, numeric attrs.indent for indentable blocks, 0 for regular blocks). */
-  indent: number;
-  /** Position of enclosing parent listItem or parent indentable block, if nested. */
-  parentPos: number | null;
-  /** Position of the enclosing top-level document block (useful when dropping non-list blocks near a list). */
-  rootBlockPos: number;
-  rootBlockEndPos: number;
-  /** True when this block currently has child items/subtasks. */
-  hasChildren: boolean;
-  /** List-specific metadata (only populated when kind === 'listItem'). */
+  kind: DraggableKind;
+  depth: number;
+  hasNestedList: boolean;
+  isRtl: boolean;
+  parentItemPos?: number;
   listPos?: number;
   listEndPos?: number;
-  listType?: 'bulletList' | 'orderedList';
+  listType?: 'bulletList' | 'orderedList' | 'taskList';
   listChildCount?: number;
-  /** Inline-start padding in px (used for flat indented blocks like tasks). */
-  contentInsetPx: number;
-  isRtl: boolean;
   dom: HTMLElement;
-  /** Full bounding rect (includes nested children/subtasks). */
+  /** All DOM elements belonging to this dragged subtree (used to dim flat children while dragging). */
+  subtreeDoms?: HTMLElement[];
   rect: DOMRect;
-  /** Own content row bounding rect (excludes nested sublists / descendant subtasks). */
+  /** Bounds of just this item's own content (excluding any nested/indented child items). */
   ownRect: DOMRect;
   label: string;
 }
 
-export interface HandleBounds {
-  top: number;
-  left: number;
-  height: number;
-  isTall: boolean;
-}
+export type DropPlacement = 'before' | 'after' | 'inside';
 
-export interface BlockDropTarget {
+export interface DropTarget {
   target: DraggableBlock;
   placement: DropPlacement;
   lineY: number;
   lineLeft: number;
   lineWidth: number;
+  /** Bounds of the target parent row when nesting a child inside it */
   highlightRect?: {
     top: number;
     left: number;
@@ -68,18 +89,11 @@ export interface BlockDropTarget {
     height: number;
   };
   isRtl: boolean;
-  actionHint?: string;
 }
 
-function clampIndent(value: unknown): number {
-  const n = Number(value ?? 0);
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(MAX_INDENT_LEVEL, Math.round(n)));
-}
-
-function isIndentableNode(node: PMNode): boolean {
-  return typeof node.attrs?.indent === 'number';
-}
+const LIST_NODE_NAMES = new Set(['bulletList', 'orderedList', 'taskList']);
+const HANDLE_WIDTH = 20;
+const DEFAULT_MAX_FLAT_INDENT = 6;
 
 function detectIsRtl(dom: HTMLElement): boolean {
   try {
@@ -89,37 +103,100 @@ function detectIsRtl(dom: HTMLElement): boolean {
   }
 }
 
-function readInlineStartPadding(dom: HTMLElement, isRtl: boolean): number {
+function readComputedPaddingInlineStart(
+  dom: HTMLElement,
+  isRtl: boolean
+): number {
   try {
     const style = window.getComputedStyle(dom);
-    const raw = isRtl ? style.paddingRight : style.paddingLeft;
-    const parsed = parseFloat(raw);
-    return Number.isFinite(parsed) ? parsed : 0;
+    const logical = Number.parseFloat(
+      style.getPropertyValue('padding-inline-start') || style.paddingInlineStart
+    );
+    if (Number.isFinite(logical) && logical > 0) {
+      return logical;
+    }
+    const physical = Number.parseFloat(
+      isRtl ? style.paddingRight : style.paddingLeft
+    );
+    if (Number.isFinite(physical) && physical > 0) {
+      return physical;
+    }
   } catch {
-    return 0;
+    // Ignore environments without getComputedStyle
   }
+  return 0;
+}
+
+function resolveFlatIndentOffset(
+  node: PMNode,
+  dom: HTMLElement,
+  isRtl: boolean,
+  flatIndent?: FlatIndentConfig
+): number {
+  if (flatIndent?.getIndentOffset) {
+    const custom = flatIndent.getIndentOffset(node, dom);
+    return Number.isFinite(custom) && custom > 0 ? custom : 0;
+  }
+  return readComputedPaddingInlineStart(dom, isRtl);
+}
+
+function applyInlineStartInset(
+  rect: DOMRect,
+  inset: number,
+  isRtl: boolean
+): DOMRect {
+  const safeInset = Math.max(0, Math.min(inset, Math.max(0, rect.width - 24)));
+  if (safeInset <= 0) return rect;
+  return isRtl
+    ? new DOMRect(rect.left, rect.top, rect.width - safeInset, rect.height)
+    : new DOMRect(
+        rect.left + safeInset,
+        rect.top,
+        rect.width - safeInset,
+        rect.height
+      );
+}
+
+/**
+ * Returns whether two flat-indented nodes can participate in the same
+ * parent/descendant subtree. Defaults to matching `node.type.name` so tasks
+ * only group with tasks and never absorb adjacent differently-typed blocks.
+ */
+export function canGroupFlatNodes(
+  childNode: PMNode,
+  parentNode: PMNode,
+  flatIndent?: FlatIndentConfig
+): boolean {
+  if (flatIndent?.canGroup) {
+    return flatIndent.canGroup(childNode, parentNode);
+  }
+  if (flatIndent?.canNest) {
+    return flatIndent.canNest(childNode, parentNode);
+  }
+  return childNode.type.name === parentNode.type.name;
 }
 
 function getBlockLabel(node: PMNode): string {
-  // For list items, read only the primary paragraph text rather than nested sublists
-  if (node.type.name === 'listItem') {
-    let primary = '';
-    node.forEach((child) => {
-      if (!primary && child.type.name !== 'bulletList' && child.type.name !== 'orderedList') {
-        primary = child.textContent.trim().replace(/\s+/g, ' ');
-      }
-    });
-    if (primary) {
-      return primary.length > 42 ? `${primary.slice(0, 42)}…` : primary;
-    }
-    return 'List item';
+  let text = '';
+  if (node.type.name === 'listItem' || node.type.name === 'taskItem') {
+    const firstChild = node.firstChild;
+    text = (firstChild ? firstChild.textContent : node.textContent)
+      .trim()
+      .replace(/\s+/g, ' ');
+  } else {
+    text = node.textContent.trim().replace(/\s+/g, ' ');
   }
 
-  const text = node.textContent.trim().replace(/\s+/g, ' ');
   if (text) {
     return text.length > 42 ? `${text.slice(0, 42)}…` : text;
   }
   switch (node.type.name) {
+    case 'imageGallery': {
+      const count = Array.isArray(node.attrs.images)
+        ? node.attrs.images.length
+        : 0;
+      return count === 1 ? 'Image' : `Image collage (${count} images)`;
+    }
     case 'horizontalRule':
       return 'Divider';
     case 'codeBlock':
@@ -129,45 +206,56 @@ function getBlockLabel(node: PMNode): string {
     case 'heading':
       return `Heading ${node.attrs.level ?? 1}`;
     default:
-      if (typeof node.attrs?.title === 'string' && node.attrs.title.trim()) {
-        return node.attrs.title.trim();
-      }
-      return 'Block';
+      return 'Empty block';
   }
 }
 
-/**
- * Computes the bounding rect of a listItem's own primary content, excluding any
- * nested <ul>/<ol> children so grab handles and hover bands match just this row.
- */
-function computeOwnRect(dom: HTMLElement, fullRect: DOMRect): DOMRect {
-  let minTop = Infinity;
-  let maxBottom = -Infinity;
-  let minLeft = Infinity;
-  let maxRight = -Infinity;
-  let foundOwnChild = false;
+function computeOwnRect(
+  dom: HTMLElement,
+  fullRect: DOMRect,
+  hasNestedList: boolean
+): DOMRect {
+  if (!hasNestedList) return fullRect;
 
-  for (let i = 0; i < dom.children.length; i += 1) {
-    const child = dom.children[i] as HTMLElement;
-    const tag = child.tagName;
-    if (tag === 'UL' || tag === 'OL') continue;
-    const r = child.getBoundingClientRect();
-    if (r.height <= 0 && r.width <= 0) continue;
-    foundOwnChild = true;
-    minTop = Math.min(minTop, r.top);
-    maxBottom = Math.max(maxBottom, r.bottom);
-    minLeft = Math.min(minLeft, r.left);
-    maxRight = Math.max(maxRight, r.right);
+  let top = fullRect.top;
+  let bottom = fullRect.top;
+  let found = false;
+
+  const inspectElement = (el: HTMLElement) => {
+    for (const child of Array.from(el.children)) {
+      if (!(child instanceof HTMLElement)) continue;
+      const tag = child.tagName;
+      if (tag === 'UL' || tag === 'OL') continue;
+      if (tag === 'DIV' && el.getAttribute('data-type') === 'taskItem') {
+        inspectElement(child);
+        continue;
+      }
+      const r = child.getBoundingClientRect();
+      if (r.height > 0) {
+        if (!found) {
+          top = r.top;
+          bottom = r.bottom;
+          found = true;
+        } else {
+          top = Math.min(top, r.top);
+          bottom = Math.max(bottom, r.bottom);
+        }
+      }
+    }
+  };
+
+  inspectElement(dom);
+
+  if (!found || bottom <= top) {
+    return new DOMRect(
+      fullRect.left,
+      fullRect.top,
+      fullRect.width,
+      Math.min(28, fullRect.height)
+    );
   }
 
-  if (!foundOwnChild) return fullRect;
-
-  return new DOMRect(
-    minLeft,
-    minTop,
-    Math.max(1, maxRight - minLeft),
-    Math.max(1, maxBottom - minTop),
-  );
+  return new DOMRect(fullRect.left, top, fullRect.width, bottom - top);
 }
 
 function collectListItems(
@@ -175,53 +263,48 @@ function collectListItems(
   listNode: PMNode,
   listPos: number,
   depth: number,
-  parentItemPos: number | null,
-  rootBlockPos: number,
-  rootBlockEndPos: number,
-  out: DraggableBlock[],
-): void {
-  const listType =
-    listNode.type.name === 'orderedList' ? 'orderedList' : 'bulletList';
+  parentItemPos: number | undefined,
+  out: DraggableBlock[]
+) {
   const listEndPos = listPos + listNode.nodeSize;
+  const listType = listNode.type.name as
+    | 'bulletList'
+    | 'orderedList'
+    | 'taskList';
   const listChildCount = listNode.childCount;
 
-  listNode.forEach((itemNode, offset) => {
-    const itemPos = listPos + 1 + offset;
+  listNode.forEach((itemNode, itemOffset) => {
+    const itemPos = listPos + 1 + itemOffset;
     const itemEndPos = itemPos + itemNode.nodeSize;
-    if (itemNode.type.name !== 'listItem') return;
+    const dom = view.nodeDOM(itemPos);
 
-    const domNode = view.nodeDOM(itemPos);
     let hasNestedList = false;
-    itemNode.forEach((sub) => {
-      if (sub.type.name === 'bulletList' || sub.type.name === 'orderedList') {
+    itemNode.forEach((child) => {
+      if (LIST_NODE_NAMES.has(child.type.name)) {
         hasNestedList = true;
       }
     });
 
-    if (domNode instanceof HTMLElement) {
-      const rect = domNode.getBoundingClientRect();
-      if (rect.height > 0) {
-        const ownRect = computeOwnRect(domNode, rect);
+    if (dom instanceof HTMLElement && dom.isConnected) {
+      const rect = dom.getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        const ownRect = computeOwnRect(dom, rect, hasNestedList);
         out.push({
-          kind: 'listItem',
+          id: `${itemPos}`,
           pos: itemPos,
           endPos: itemEndPos,
-          subtreeEndPos: itemEndPos,
-          subtreeCount: 1,
+          ownEndPos: itemEndPos,
           node: itemNode,
-          index: out.length,
-          indent: depth,
-          parentPos: parentItemPos,
-          rootBlockPos,
-          rootBlockEndPos,
-          hasChildren: hasNestedList,
+          kind: itemNode.type.name === 'taskItem' ? 'taskItem' : 'listItem',
+          depth,
+          hasNestedList,
+          isRtl: detectIsRtl(dom),
+          parentItemPos,
           listPos,
           listEndPos,
           listType,
           listChildCount,
-          contentInsetPx: 0,
-          isRtl: detectIsRtl(domNode),
-          dom: domNode,
+          dom,
           rect,
           ownRect,
           label: getBlockLabel(itemNode),
@@ -229,858 +312,901 @@ function collectListItems(
       }
     }
 
-    // Recurse into any nested lists inside this listItem
-    itemNode.forEach((subNode, subOffset) => {
-      if (
-        subNode.type.name === 'bulletList' ||
-        subNode.type.name === 'orderedList'
-      ) {
-        const nestedListPos = itemPos + 1 + subOffset;
-        collectListItems(
-          view,
-          subNode,
-          nestedListPos,
-          depth + 1,
-          itemPos,
-          rootBlockPos,
-          rootBlockEndPos,
-          out,
-        );
+    itemNode.forEach((child, childOffset) => {
+      if (LIST_NODE_NAMES.has(child.type.name)) {
+        const nestedListPos = itemPos + 1 + childOffset;
+        collectListItems(view, child, nestedListPos, depth + 1, itemPos, out);
       }
     });
   });
 }
 
-interface RawTopBlock {
+interface TopLevelEntry {
+  node: PMNode;
   pos: number;
   endPos: number;
-  node: PMNode;
-  dom: HTMLElement;
-  rect: DOMRect;
-  isRtl: boolean;
+  flatIndent: number | null;
 }
 
-/**
- * Collects all draggable items in the document:
- * - Individual nested listItems inside bulletList / orderedList
- * - Flat indentable blocks (any top-level block with a numeric `indent` attr)
- *   with computed parent/child subtree boundaries
- * - Standard top-level blocks (paragraphs, headings, quotes, code, cards, etc.)
- */
-export function getDraggableBlocks(view: EditorView): DraggableBlock[] {
-  const topEntries: Array<{
-    pos: number;
-    endPos: number;
-    node: PMNode;
-    raw?: RawTopBlock;
-  }> = [];
-
-  view.state.doc.forEach((node, offset) => {
-    const pos = offset;
-    const endPos = pos + node.nodeSize;
-    if (node.type.name === 'bulletList' || node.type.name === 'orderedList') {
-      topEntries.push({ pos, endPos, node });
-      return;
-    }
-    const domNode = view.nodeDOM(pos);
-    if (domNode instanceof HTMLElement) {
-      const rect = domNode.getBoundingClientRect();
-      if (rect.height > 0) {
-        topEntries.push({
-          pos,
-          endPos,
-          node,
-          raw: {
-            pos,
-            endPos,
-            node,
-            dom: domNode,
-            rect,
-            isRtl: detectIsRtl(domNode),
-          },
-        });
-      }
-    }
+function collectTopLevelEntries(
+  doc: PMNode,
+  flatIndent?: FlatIndentConfig
+): TopLevelEntry[] {
+  const entries: TopLevelEntry[] = [];
+  doc.forEach((node, offset) => {
+    const rawIndent =
+      flatIndent && !LIST_NODE_NAMES.has(node.type.name)
+        ? flatIndent.getIndent(node)
+        : null;
+    const normalizedIndent =
+      rawIndent !== null && Number.isFinite(rawIndent)
+        ? Math.max(0, Math.floor(rawIndent))
+        : null;
+    entries.push({
+      node,
+      pos: offset,
+      endPos: offset + node.nodeSize,
+      flatIndent: normalizedIndent,
+    });
   });
+  return entries;
+}
 
-  const blocks: DraggableBlock[] = [];
+function computeFlatSubtreeLastIndex(
+  entries: TopLevelEntry[],
+  index: number,
+  flatIndent?: FlatIndentConfig
+): number {
+  const parentEntry = entries[index];
+  const baseIndent = parentEntry?.flatIndent;
+  if (baseIndent === null || baseIndent === undefined) return index;
 
-  for (let i = 0; i < topEntries.length; i += 1) {
-    const entry = topEntries[i];
+  let last = index;
+  for (let j = index + 1; j < entries.length; j++) {
+    const nextEntry = entries[j];
+    const nextIndent = nextEntry.flatIndent;
     if (
-      entry.node.type.name === 'bulletList' ||
-      entry.node.type.name === 'orderedList'
+      nextIndent === null ||
+      nextIndent <= baseIndent ||
+      !canGroupFlatNodes(nextEntry.node, parentEntry.node, flatIndent)
     ) {
-      collectListItems(
-        view,
-        entry.node,
-        entry.pos,
-        0,
-        null,
-        entry.pos,
-        entry.endPos,
-        blocks,
-      );
+      break;
+    }
+    last = j;
+  }
+  return last;
+}
+
+function findFlatParentPos(
+  entries: TopLevelEntry[],
+  index: number,
+  flatIndent?: FlatIndentConfig
+): number | undefined {
+  const currentEntry = entries[index];
+  const baseIndent = currentEntry?.flatIndent;
+  if (baseIndent === null || baseIndent === undefined || baseIndent <= 0) {
+    return undefined;
+  }
+
+  for (let j = index - 1; j >= 0; j--) {
+    const prevEntry = entries[j];
+    const prevIndent = prevEntry.flatIndent;
+    if (
+      prevIndent === null ||
+      !canGroupFlatNodes(currentEntry.node, prevEntry.node, flatIndent)
+    ) {
+      return undefined;
+    }
+    if (prevIndent < baseIndent) {
+      return prevEntry.pos;
+    }
+  }
+  return undefined;
+}
+
+export function getDraggableBlocks(
+  view: EditorView,
+  flatIndent?: FlatIndentConfig
+): DraggableBlock[] {
+  const blocks: DraggableBlock[] = [];
+  const doc = view.state.doc;
+  const entries = collectTopLevelEntries(doc, flatIndent);
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const { node, pos, endPos } = entry;
+
+    if (LIST_NODE_NAMES.has(node.type.name)) {
+      collectListItems(view, node, pos, 0, undefined, blocks);
       continue;
     }
 
-    const raw = entry.raw;
-    if (!raw) continue;
+    const dom = view.nodeDOM(pos);
+    if (!(dom instanceof HTMLElement) || !dom.isConnected) {
+      continue;
+    }
 
-    if (isIndentableNode(entry.node)) {
-      const myIndent = clampIndent(entry.node.attrs.indent);
-      const typeName = entry.node.type.name;
+    const rawOwnRect = dom.getBoundingClientRect();
+    if (rawOwnRect.width <= 0 && rawOwnRect.height <= 0) {
+      continue;
+    }
 
-      // Compute contiguous descendant subtree
-      let subtreeEndPos = entry.endPos;
-      let subtreeCount = 1;
-      let maxBottom = raw.rect.bottom;
+    const isRtl = detectIsRtl(dom);
 
-      for (let j = i + 1; j < topEntries.length; j += 1) {
-        const next = topEntries[j];
-        if (next.node.type.name !== typeName) break;
-        const nextIndent = clampIndent(next.node.attrs.indent);
-        if (nextIndent <= myIndent) break;
-        subtreeEndPos = next.endPos;
-        subtreeCount += 1;
-        if (next.raw) {
-          maxBottom = Math.max(maxBottom, next.raw.rect.bottom);
-        }
-      }
+    if (entry.flatIndent !== null) {
+      const indentInset = resolveFlatIndentOffset(node, dom, isRtl, flatIndent);
+      const ownRect = applyInlineStartInset(rawOwnRect, indentInset, isRtl);
 
-      // Compute nearest preceding parent at lower indent
-      let parentPos: number | null = null;
-      if (myIndent > 0) {
-        for (let j = i - 1; j >= 0; j -= 1) {
-          const prev = topEntries[j];
-          if (prev.node.type.name !== typeName) break;
-          const prevIndent = clampIndent(prev.node.attrs.indent);
-          if (prevIndent < myIndent) {
-            parentPos = prev.pos;
-            break;
+      const lastSubtreeIdx = computeFlatSubtreeLastIndex(entries, i, flatIndent);
+      const subtreeEndPos = entries[lastSubtreeIdx].endPos;
+      const hasChildren = lastSubtreeIdx > i;
+      const parentItemPos = findFlatParentPos(entries, i, flatIndent);
+
+      let unionTop = ownRect.top;
+      let unionBottom = ownRect.bottom;
+      const subtreeDoms: HTMLElement[] = [dom];
+
+      for (let j = i + 1; j <= lastSubtreeIdx; j++) {
+        const childDom = view.nodeDOM(entries[j].pos);
+        if (childDom instanceof HTMLElement && childDom.isConnected) {
+          subtreeDoms.push(childDom);
+          const childRect = childDom.getBoundingClientRect();
+          if (childRect.width > 0 || childRect.height > 0) {
+            unionTop = Math.min(unionTop, childRect.top);
+            unionBottom = Math.max(unionBottom, childRect.bottom);
           }
         }
       }
 
-      const subtreeRect = new DOMRect(
-        raw.rect.left,
-        raw.rect.top,
-        raw.rect.width,
-        Math.max(raw.rect.height, maxBottom - raw.rect.top),
-      );
+      // Align the handle's start edge with the parent's own inset column while
+      // spanning vertically across the entire contiguous flat-indented subtree.
+      const unionRect = hasChildren
+        ? new DOMRect(
+            ownRect.left,
+            unionTop,
+            ownRect.width,
+            Math.max(ownRect.height, unionBottom - unionTop)
+          )
+        : ownRect;
 
       blocks.push({
-        kind: 'indentable',
-        pos: entry.pos,
-        endPos: entry.endPos,
-        subtreeEndPos,
-        subtreeCount,
-        node: entry.node,
-        index: blocks.length,
-        indent: myIndent,
-        parentPos,
-        rootBlockPos: entry.pos,
-        rootBlockEndPos: subtreeEndPos,
-        hasChildren: subtreeCount > 1,
-        contentInsetPx: readInlineStartPadding(raw.dom, raw.isRtl),
-        isRtl: raw.isRtl,
-        dom: raw.dom,
-        rect: subtreeRect,
-        ownRect: raw.rect,
-        label: getBlockLabel(entry.node),
+        id: `${pos}`,
+        pos,
+        endPos: subtreeEndPos,
+        ownEndPos: endPos,
+        node,
+        kind: 'flatIndent',
+        depth: entry.flatIndent,
+        hasNestedList: hasChildren,
+        isRtl,
+        parentItemPos,
+        dom,
+        subtreeDoms,
+        rect: unionRect,
+        ownRect,
+        label: getBlockLabel(node),
       });
       continue;
     }
 
     blocks.push({
+      id: `${pos}`,
+      pos,
+      endPos,
+      ownEndPos: endPos,
+      node,
       kind: 'block',
-      pos: entry.pos,
-      endPos: entry.endPos,
-      subtreeEndPos: entry.endPos,
-      subtreeCount: 1,
-      node: entry.node,
-      index: blocks.length,
-      indent: 0,
-      parentPos: null,
-      rootBlockPos: entry.pos,
-      rootBlockEndPos: entry.endPos,
-      hasChildren: false,
-      contentInsetPx: 0,
-      isRtl: raw.isRtl,
-      dom: raw.dom,
-      rect: raw.rect,
-      ownRect: raw.rect,
-      label: getBlockLabel(entry.node),
+      depth: 0,
+      hasNestedList: false,
+      isRtl,
+      dom,
+      rect: rawOwnRect,
+      ownRect: rawOwnRect,
+      label: getBlockLabel(node),
     });
   }
 
   return blocks;
 }
 
-/** Backwards-compatible alias */
-export const getTopLevelBlocks = getDraggableBlocks;
-
 /**
- * Computes full-height grab-handle coordinates aligned cleanly to the hovered
- * block's own visual bounds, with RTL mirroring and zero hover dead zones.
+ * Matches a previously tracked block against freshly measured blocks so grab
+ * handles resize cleanly after edits and disappear immediately when deleted.
  */
-export function getHandleBounds(
-  block: DraggableBlock,
-  containerRect: DOMRect,
-): HandleBounds {
-  const r = block.ownRect;
-  const isHr = block.node.type.name === 'horizontalRule';
-  const rawHeight = r.height;
-  const inset = rawHeight > 32 ? 2 : 0;
-  const height = isHr ? 22 : Math.max(24, Math.round(rawHeight - inset * 2));
-  const top = isHr
-    ? Math.round(r.top - containerRect.top + rawHeight / 2 - 11)
-    : Math.round(r.top - containerRect.top + inset);
-
-  // Place handle right beside the block's inline-start edge inside the extended gutter.
-  // For listItems, offset slightly further so we clear the bullet/number marker cleanly.
-  const handleWidth = 26;
-  const gutterGap = block.kind === 'listItem' ? 38 : 28;
-  const left = block.isRtl
-    ? Math.min(
-        containerRect.width - handleWidth - 2,
-        Math.round(r.right - containerRect.left + (gutterGap - handleWidth)),
-      )
-    : Math.max(2, Math.round(r.left - containerRect.left - gutterGap));
-
-  return {
-    top,
-    left,
-    height,
-    isTall: height > 44,
-  };
-}
-
-/**
- * Finds the hovered draggable block using `ownRect` bands so nested list items
- * and subtasks never overlap vertically and moving horizontally toward the
- * grab handle keeps the same block active with zero dead zone.
- */
-export function findHoveredBlock(
+export function findMatchingBlock(
   blocks: DraggableBlock[],
-  clientY: number,
-  clientX?: number,
-  containerRect?: DOMRect,
+  previous: DraggableBlock
 ): DraggableBlock | null {
-  if (
-    typeof clientX === 'number' &&
-    containerRect &&
-    (clientX < containerRect.left - 8 || clientX > containerRect.right + 8)
-  ) {
-    return null;
+  if (previous.dom && previous.dom.isConnected) {
+    const byDom = blocks.find((b) => b.dom === previous.dom);
+    if (byDom) return byDom;
   }
 
-  // Exact ownRect vertical band match first (deepest/most specific wins if any overlap)
-  let match: DraggableBlock | null = null;
-  for (const block of blocks) {
-    if (clientY >= block.ownRect.top - 2 && clientY <= block.ownRect.bottom + 2) {
-      if (!match || block.indent >= match.indent) {
-        match = block;
-      }
-    }
-  }
-  return match;
-}
-
-function isDescendantOf(candidate: DraggableBlock, ancestor: DraggableBlock): boolean {
   return (
-    candidate.pos >= ancestor.pos && candidate.endPos <= ancestor.subtreeEndPos
+    blocks.find(
+      (b) =>
+        b.pos === previous.pos &&
+        b.kind === previous.kind &&
+        b.node.type.name === previous.node.type.name
+    ) ?? null
   );
 }
 
-function canNestInside(source: DraggableBlock, target: DraggableBlock): boolean {
-  if (target.kind === 'listItem') {
-    return (
-      source.kind === 'listItem' ||
-      source.node.type.name === 'paragraph' ||
-      source.node.type.name === 'heading'
-    );
+export function getHandleLeft(
+  block: DraggableBlock,
+  containerRect: DOMRect
+): number {
+  if (block.isRtl) {
+    const clearance =
+      block.kind === 'listItem'
+        ? 20
+        : block.kind === 'taskItem'
+          ? 6
+          : 10;
+    const desired = block.rect.right - containerRect.left + clearance;
+    return Math.min(containerRect.width - HANDLE_WIDTH - 6, desired);
   }
-  if (
-    target.kind === 'indentable' &&
-    source.kind === 'indentable' &&
-    source.node.type.name === target.node.type.name
-  ) {
-    return target.indent < MAX_INDENT_LEVEL;
-  }
-  return false;
+
+  const gutterGap =
+    block.kind === 'listItem'
+      ? 40
+      : block.kind === 'taskItem'
+        ? 26
+        : 30;
+  return Math.max(6, block.rect.left - containerRect.left - gutterGap);
 }
 
-/**
- * Computes the active drop target, placement ('before' | 'after' | 'inside'),
- * visual indicator line, optional parent highlight, and outdent gesture.
- */
-export function findBlockDropTarget(
+export function getHandleBounds(block: DraggableBlock, containerRect: DOMRect) {
+  const left = getHandleLeft(block, containerRect);
+  const rawTop = block.rect.top - containerRect.top;
+  const rawHeight = block.rect.height;
+
+  if (block.node.type.name === 'horizontalRule') {
+    return {
+      left,
+      top: rawTop - 10,
+      height: 22,
+    };
+  }
+
+  const inset = rawHeight > 34 ? 2 : 0;
+  return {
+    left,
+    top: rawTop + inset,
+    height: Math.max(24, rawHeight - inset * 2),
+  };
+}
+
+export function findHoveredBlock(
+  blocks: DraggableBlock[],
+  clientX: number,
+  clientY: number,
+  containerRect: DOMRect
+): DraggableBlock | null {
+  if (blocks.length === 0) return null;
+
+  let verticalMatches = blocks.filter(
+    (b) => clientY >= b.rect.top && clientY <= b.rect.bottom
+  );
+  if (verticalMatches.length === 0) {
+    verticalMatches = blocks.filter(
+      (b) => clientY >= b.rect.top - 4 && clientY <= b.rect.bottom + 4
+    );
+  }
+
+  if (verticalMatches.length > 0) {
+    const byDepthDesc = [...verticalMatches].sort((a, b) => b.depth - a.depth);
+    const deepest = byDepthDesc[0];
+
+    if (byDepthDesc.length === 1) {
+      return deepest;
+    }
+
+    const relX = clientX - containerRect.left;
+    const deepestHandleLeft = getHandleLeft(deepest, containerRect);
+
+    if (deepest.isRtl) {
+      if (relX > deepestHandleLeft + HANDLE_WIDTH + 2) {
+        let chosen = byDepthDesc[byDepthDesc.length - 1];
+        for (const candidate of byDepthDesc) {
+          const candidateLeft = getHandleLeft(candidate, containerRect);
+          if (relX <= candidateLeft + HANDLE_WIDTH + 8) {
+            chosen = candidate;
+            break;
+          }
+        }
+        return chosen;
+      }
+    } else if (relX < deepestHandleLeft - 2) {
+      let chosen = byDepthDesc[byDepthDesc.length - 1];
+      for (const candidate of byDepthDesc) {
+        const candidateLeft = getHandleLeft(candidate, containerRect);
+        if (relX >= candidateLeft - 8) {
+          chosen = candidate;
+          break;
+        }
+      }
+      return chosen;
+    }
+
+    return deepest;
+  }
+
+  let closest: DraggableBlock | null = null;
+  let minDist = 16;
+  for (const b of blocks) {
+    const dist = Math.min(
+      Math.abs(clientY - b.ownRect.top),
+      Math.abs(clientY - b.ownRect.bottom)
+    );
+    if (dist < minDist) {
+      minDist = dist;
+      closest = b;
+    }
+  }
+  return closest;
+}
+
+function canNestInListItem(source: Pick<DraggableBlock, 'kind' | 'node'>): boolean {
+  if (source.kind === 'flatIndent') return false;
+  return (
+    source.kind !== 'block' ||
+    source.node.type.name === 'paragraph' ||
+    source.node.type.name === 'heading'
+  );
+}
+
+function canNestInsideTarget(
+  source: Pick<DraggableBlock, 'kind' | 'node'>,
+  target: Pick<DraggableBlock, 'kind' | 'node'>,
+  flatIndent?: FlatIndentConfig
+): boolean {
+  if (target.kind === 'flatIndent') {
+    if (source.kind !== 'flatIndent') return false;
+    return flatIndent?.canNest
+      ? flatIndent.canNest(source.node, target.node)
+      : canGroupFlatNodes(source.node, target.node, flatIndent);
+  }
+  if (target.kind === 'block') return false;
+  return canNestInListItem(source);
+}
+
+export function findDropTarget(
   blocks: DraggableBlock[],
   source: DraggableBlock,
   clientX: number,
   clientY: number,
   containerRect: DOMRect,
-): BlockDropTarget | null {
+  flatIndent?: FlatIndentConfig
+): DropTarget | null {
   const candidates = blocks.filter(
-    (b) => b.pos !== source.pos && !isDescendantOf(b, source),
+    (b) => !(b.pos >= source.pos && b.endPos <= source.endPos)
   );
   if (candidates.length === 0) return null;
 
-  // Prefer direct ownRect vertical hit; otherwise pick closest ownRect center
-  let best = candidates[0];
+  let chosen = candidates[0];
   let bestDist = Infinity;
-  for (const c of candidates) {
-    if (clientY >= c.ownRect.top && clientY <= c.ownRect.bottom) {
-      best = c;
-      bestDist = 0;
-      break;
-    }
-    const midY = (c.ownRect.top + c.ownRect.bottom) / 2;
-    const dist = Math.abs(clientY - midY);
+
+  for (const b of candidates) {
+    const r = b.ownRect;
+    const mid = (r.top + r.bottom) / 2;
+    const dist = Math.abs(clientY - mid);
     if (dist < bestDist) {
       bestDist = dist;
-      best = c;
+      chosen = b;
     }
   }
 
-  const r = best.ownRect;
-  const relY = (clientY - r.top) / Math.max(1, r.height);
-  const nestAllowed = canNestInside(source, best);
-  const startEdge = best.isRtl
-    ? r.right - best.contentInsetPx
-    : r.left + best.contentInsetPx;
-  const pulledTowardEnd = best.isRtl
-    ? clientX < startEdge - 36
-    : clientX > startEdge + 36;
+  const chosenRect = chosen.ownRect;
+  const height = Math.max(1, chosenRect.bottom - chosenRect.top);
+  const mid = (chosenRect.top + chosenRect.bottom) / 2;
+  const edgeZone = Math.min(9, Math.max(5, height * 0.28));
+
+  // If the dragged item is already the sole child of `chosen`, skip nesting onto
+  // its own parent so dragging over the parent easily un-nests before/after it.
+  const alreadySoleChildOfChosen =
+    source.parentItemPos === chosen.pos &&
+    (source.kind === 'flatIndent'
+      ? source.pos === (chosen.ownEndPos ?? chosen.pos + chosen.node.nodeSize) &&
+        source.endPos === chosen.endPos
+      : source.listChildCount === 1);
+
+  const canDropInside =
+    canNestInsideTarget(source, chosen, flatIndent) &&
+    !alreadySoleChildOfChosen;
+
+  // Outdent gesture: pulling toward the start margin at the bottom of a nested/indented group
+  const pulledToStartMargin = chosen.isRtl
+    ? clientX > chosen.rect.right + 14
+    : clientX < chosen.rect.left - 14;
+
+  // Indent gesture: pulling inward over the lower edge of a nestable item
+  const pulledInward = chosen.isRtl
+    ? clientX < chosen.rect.right - 24
+    : clientX > chosen.rect.left + 24;
 
   let placement: DropPlacement;
-  if (nestAllowed) {
-    if (relY < 0.25) {
+  if (canDropInside) {
+    if (clientY < chosenRect.top + edgeZone) {
       placement = 'before';
-    } else if (relY > 0.75 && !pulledTowardEnd) {
-      placement = 'after';
-    } else if (
-      (relY >= 0.28 && relY <= 0.72) ||
-      (pulledTowardEnd && relY >= 0.25)
-    ) {
+    } else if (clientY <= chosenRect.bottom - edgeZone) {
+      placement = 'inside';
+    } else if (pulledInward) {
       placement = 'inside';
     } else {
-      placement = relY < 0.5 ? 'before' : 'after';
+      placement = 'after';
     }
   } else {
-    placement = relY < 0.5 ? 'before' : 'after';
+    placement = clientY < mid ? 'before' : 'after';
   }
 
-  let effectiveTarget = best;
-  let actionHint: string | undefined;
-
-  // Outdent gesture: dragging past the bottom of the last child of a nested parent
-  // while pulling toward the inline-start margin promotes the drop to `after` the parent.
+  let didOutdent = false;
   if (
     placement === 'after' &&
-    best.parentPos !== null &&
-    best.indent > 0 &&
-    ((best.kind === 'listItem' && source.kind === 'listItem') ||
-      (best.kind === 'indentable' &&
-        source.kind === 'indentable' &&
-        source.node.type.name === best.node.type.name))
+    chosen.depth > 0 &&
+    chosen.parentItemPos !== undefined &&
+    pulledToStartMargin
   ) {
-    const parent = blocks.find((b) => b.pos === best.parentPos);
-    const isLastChildOfParent =
-      parent &&
-      (best.kind === 'listItem'
-        ? best.endPos === (best.listEndPos ?? -1) - 1
-        : best.subtreeEndPos === parent.subtreeEndPos);
-
-    const pulledTowardStart = best.isRtl
-      ? clientX > startEdge + 12
-      : clientX < startEdge - 12;
-
-    if (parent && isLastChildOfParent && pulledTowardStart) {
-      effectiveTarget = parent;
-      actionHint = 'Outdent';
+    const parentBlock = candidates.find((b) => b.pos === chosen.parentItemPos);
+    const isLastInParent =
+      chosen.kind === 'flatIndent'
+        ? Boolean(parentBlock && chosen.endPos === parentBlock.endPos)
+        : chosen.listEndPos !== undefined && chosen.endPos === chosen.listEndPos - 1;
+    if (isLastInParent && parentBlock) {
+      chosen = parentBlock;
+      placement = 'after';
+      didOutdent = true;
     }
   }
 
-  const targetRect = effectiveTarget.ownRect;
-  const fullTargetRect = effectiveTarget.rect;
-  const baseStartOffset = effectiveTarget.contentInsetPx;
+  if (!didOutdent && placement === 'after' && chosen.hasNestedList) {
+    const firstChild = candidates.find((b) => b.parentItemPos === chosen.pos);
+    if (firstChild && clientY < firstChild.ownRect.bottom) {
+      chosen = firstChild;
+      placement = 'before';
+    }
+  }
 
   if (placement === 'inside') {
-    const nestStepPx = 24;
-    const indentOffset = baseStartOffset + nestStepPx;
-    const lineLeft = effectiveTarget.isRtl
-      ? Math.max(0, targetRect.left - containerRect.left)
-      : Math.max(0, targetRect.left - containerRect.left + indentOffset);
-    const lineWidth = Math.max(48, targetRect.width - indentOffset);
+    const indent = Math.min(24, Math.max(12, chosen.rect.width * 0.15));
+    const lineY = chosen.ownRect.bottom + 3 - containerRect.top;
+    const lineWidth = Math.max(36, chosen.rect.width - indent);
+    const lineLeft = chosen.isRtl
+      ? chosen.rect.left - containerRect.left
+      : chosen.rect.left - containerRect.left + indent;
 
     return {
-      target: effectiveTarget,
-      placement: 'inside',
-      lineY: targetRect.bottom - containerRect.top + 1,
+      target: chosen,
+      placement,
+      lineY,
       lineLeft,
       lineWidth,
       highlightRect: {
-        top: targetRect.top - containerRect.top - 2,
-        left: Math.max(0, targetRect.left - containerRect.left - 4),
-        width: targetRect.width + 8,
-        height: targetRect.height + 4,
+        top: chosen.ownRect.top - containerRect.top - 2,
+        left: chosen.rect.left - containerRect.left - 6,
+        width: chosen.rect.width + 12,
+        height: chosen.ownRect.height + 4,
       },
-      isRtl: effectiveTarget.isRtl,
-      actionHint: `Nest inside “${effectiveTarget.label}”`,
+      isRtl: chosen.isRtl,
     };
   }
 
-  // If dropping 'after' a parent that has children, show the line below its full subtree
-  // (where the moved item will actually land so it doesn't split the parent from its children).
-  const isBefore = placement === 'before';
-  const rawY = isBefore
-    ? targetRect.top - 2
-    : effectiveTarget.hasChildren
-      ? fullTargetRect.bottom + 2
-      : targetRect.bottom + 2;
-
-  // When dragging an indentable/listItem onto a non-matching top-level block, drop at indent 0.
-  const useTargetInset =
-    effectiveTarget.kind === 'indentable' &&
-    source.kind === 'indentable' &&
-    source.node.type.name === effectiveTarget.node.type.name;
-  const lineInset = useTargetInset ? baseStartOffset : 0;
-
-  const lineLeft = effectiveTarget.isRtl
-    ? Math.max(0, targetRect.left - containerRect.left)
-    : Math.max(0, targetRect.left - containerRect.left + lineInset);
-  const lineWidth = Math.max(48, targetRect.width - lineInset);
+  const lineRect = placement === 'after' ? chosen.rect : chosen.ownRect;
+  const lineY =
+    (placement === 'before' ? lineRect.top - 4 : lineRect.bottom + 4) -
+    containerRect.top;
+  const lineLeft = chosen.rect.left - containerRect.left;
+  const lineWidth = chosen.rect.width;
 
   return {
-    target: effectiveTarget,
+    target: chosen,
     placement,
-    lineY: rawY - containerRect.top,
+    lineY,
     lineLeft,
     lineWidth,
-    isRtl: effectiveTarget.isRtl,
-    actionHint,
+    isRtl: chosen.isRtl,
   };
 }
 
-/**
- * Pure, DOM-free move specification used by `buildMoveTransaction` so
- * reordering, nesting, outdenting, and subtree shifts are unit-testable
- * directly against ProseMirror `EditorState`.
- */
-export interface MoveNodeSpec {
-  kind: DraggableKind;
-  pos: number;
-  endPos: number;
-  subtreeEndPos: number;
-  node: PMNode;
-  indent: number;
-  parentPos: number | null;
-  rootBlockPos: number;
-  rootBlockEndPos: number;
-  listPos?: number;
-  listEndPos?: number;
-  listType?: 'bulletList' | 'orderedList';
-  listChildCount?: number;
-}
+export type MovableBlockRef = Pick<
+  DraggableBlock,
+  | 'pos'
+  | 'endPos'
+  | 'ownEndPos'
+  | 'node'
+  | 'kind'
+  | 'depth'
+  | 'listPos'
+  | 'listEndPos'
+  | 'listType'
+  | 'listChildCount'
+  | 'parentItemPos'
+>;
 
-function collectSubtreeNodes(
+/**
+ * Pure document-only collector returning movable block/item/subtree references
+ * without requiring DOM layout (useful for keyboard commands, custom integrations,
+ * and unit testing).
+ */
+export function collectMovableBlockRefs(
   doc: PMNode,
-  fromPos: number,
-  toPos: number,
-): PMNode[] {
-  const nodes: PMNode[] = [];
-  doc.forEach((child, offset) => {
-    const start = offset;
-    const end = offset + child.nodeSize;
-    if (start >= fromPos && end <= toPos) {
-      nodes.push(child);
-    }
-  });
-  return nodes;
-}
+  flatIndent?: FlatIndentConfig
+): MovableBlockRef[] {
+  const refs: MovableBlockRef[] = [];
 
-function findFirstNestedListPos(
-  itemNode: PMNode,
-  itemPos: number,
-): number | null {
-  let found: number | null = null;
-  itemNode.forEach((child, offset) => {
-    if (
-      found === null &&
-      (child.type.name === 'bulletList' || child.type.name === 'orderedList')
-    ) {
-      found = itemPos + 1 + offset;
-    }
-  });
-  return found;
-}
+  const collectList = (
+    listNode: PMNode,
+    listPos: number,
+    depth: number,
+    parentItemPos?: number
+  ) => {
+    const listEndPos = listPos + listNode.nodeSize;
+    const listType = listNode.type.name as
+      | 'bulletList'
+      | 'orderedList'
+      | 'taskList';
+    listNode.forEach((itemNode, itemOffset) => {
+      const itemPos = listPos + 1 + itemOffset;
+      const itemEndPos = itemPos + itemNode.nodeSize;
+      refs.push({
+        pos: itemPos,
+        endPos: itemEndPos,
+        ownEndPos: itemEndPos,
+        node: itemNode,
+        kind: itemNode.type.name === 'taskItem' ? 'taskItem' : 'listItem',
+        depth,
+        listPos,
+        listEndPos,
+        listType,
+        listChildCount: listNode.childCount,
+        parentItemPos,
+      });
 
-function setSelectionNearInsert(tr: Transaction, insertPos: number): void {
-  const targetSelectionPos = Math.min(insertPos + 1, tr.doc.content.size);
-  try {
-    tr.setSelection(TextSelection.near(tr.doc.resolve(targetSelectionPos)));
-  } catch {
-    // Atomic nodes without text positions keep default selection
+      itemNode.forEach((child, childOffset) => {
+        if (LIST_NODE_NAMES.has(child.type.name)) {
+          collectList(child, itemPos + 1 + childOffset, depth + 1, itemPos);
+        }
+      });
+    });
+  };
+
+  const entries = collectTopLevelEntries(doc, flatIndent);
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (LIST_NODE_NAMES.has(entry.node.type.name)) {
+      collectList(entry.node, entry.pos, 0);
+    } else if (entry.flatIndent !== null) {
+      const lastIdx = computeFlatSubtreeLastIndex(entries, i, flatIndent);
+      refs.push({
+        pos: entry.pos,
+        endPos: entries[lastIdx].endPos,
+        ownEndPos: entry.endPos,
+        node: entry.node,
+        kind: 'flatIndent',
+        depth: entry.flatIndent,
+        parentItemPos: findFlatParentPos(entries, i, flatIndent),
+      });
+    } else {
+      refs.push({
+        pos: entry.pos,
+        endPos: entry.endPos,
+        ownEndPos: entry.endPos,
+        node: entry.node,
+        kind: 'block',
+        depth: 0,
+      });
+    }
   }
+
+  return refs;
 }
 
-/**
- * Builds a single atomic ProseMirror transaction for moving `source` relative
- * to `target` with `placement` ('before' | 'after' | 'inside').
- *
- * Supports:
- * - Indentable subtrees (e.g. tasks + subtasks) moving intact with automatic indent shifting
- * - Nested listItems (bulletList / orderedList) moving intact, nesting, outdenting, and empty-list cleanup
- * - Standard blocks reordering and converting paragraphs/headings into list items when dropped on a list
- *
- * Returns `null` if the move is a no-op or would create a parent->descendant cycle.
- */
-export function buildMoveTransaction(
+function buildListItemNode(
   state: EditorState,
-  source: MoveNodeSpec,
-  target: MoveNodeSpec,
-  placement: DropPlacement,
-): Transaction | null {
-  if (source.pos === target.pos) return null;
+  source: MovableBlockRef,
+  targetItemKind: 'listItem' | 'taskItem'
+): PMNode | null {
+  const { schema } = state;
 
-  // Cycle guard: cannot drop any node onto itself or inside its own subtree
-  if (target.pos >= source.pos && target.endPos <= source.subtreeEndPos) {
+  if (source.kind === 'flatIndent') {
     return null;
   }
 
-  const { schema } = state;
-
-  // ── 1. Flat indentable block + descendant subtree (e.g. tasks & subtasks) ──
-  if (source.kind === 'indentable') {
-    const sameIndentable =
-      target.kind === 'indentable' &&
-      target.node.type.name === source.node.type.name;
-
-    let insertPosOriginal: number;
-    let newRootIndent: number;
-
-    if (sameIndentable) {
-      if (placement === 'before') {
-        insertPosOriginal = target.pos;
-        newRootIndent = target.indent;
-      } else if (placement === 'inside') {
-        insertPosOriginal = target.endPos;
-        newRootIndent = Math.min(MAX_INDENT_LEVEL, target.indent + 1);
-      } else {
-        insertPosOriginal = target.subtreeEndPos;
-        newRootIndent = target.indent;
-      }
-    } else if (target.kind === 'listItem') {
-      insertPosOriginal =
-        placement === 'before' ? target.rootBlockPos : target.rootBlockEndPos;
-      newRootIndent = 0;
-    } else {
-      insertPosOriginal = placement === 'before' ? target.pos : target.endPos;
-      newRootIndent = 0;
+  if (source.kind !== 'block') {
+    if (source.kind === targetItemKind) {
+      return source.node;
     }
-
-    const delta = newRootIndent - source.indent;
-    if (
-      delta === 0 &&
-      (insertPosOriginal === source.pos ||
-        insertPosOriginal === source.subtreeEndPos)
-    ) {
-      return null;
+    if (targetItemKind === 'taskItem') {
+      return schema.nodes.taskItem.create({ checked: false }, source.node.content);
     }
-
-    const subtreeNodes = collectSubtreeNodes(
-      state.doc,
-      source.pos,
-      source.subtreeEndPos,
-    );
-    if (subtreeNodes.length === 0) return null;
-
-    const shifted = subtreeNodes.map((n) => {
-      const nextIndent = clampIndent((n.attrs.indent ?? 0) + delta);
-      if (nextIndent === n.attrs.indent) return n;
-      return n.type.create(
-        { ...n.attrs, indent: nextIndent },
-        n.content,
-        n.marks,
-      );
-    });
-
-    const tr = state.tr;
-    tr.delete(source.pos, source.subtreeEndPos);
-    const mappedInsert = tr.mapping.map(insertPosOriginal);
-    tr.insert(mappedInsert, Fragment.fromArray(shifted));
-    setSelectionNearInsert(tr, mappedInsert);
-    return tr;
+    return schema.nodes.listItem.create(null, source.node.content);
   }
 
-  // ── 2. Nested ProseMirror listItem (bulletList / orderedList) ──────────────
-  if (source.kind === 'listItem') {
-    const deleteFrom =
-      source.listChildCount === 1 && typeof source.listPos === 'number'
-        ? source.listPos
-        : source.pos;
-    const deleteTo =
-      source.listChildCount === 1 && typeof source.listEndPos === 'number'
-        ? source.listEndPos
-        : source.endPos;
-
-    if (target.kind === 'listItem') {
-      if (placement === 'inside') {
-        const nestedListPos = findFirstNestedListPos(target.node, target.pos);
-        if (nestedListPos !== null) {
-          // Already first child of this exact nested list -> no-op
-          if (source.pos === nestedListPos + 1) return null;
-          // Sole child of this exact nested list -> no-op
-          if (
-            source.listChildCount === 1 &&
-            source.listPos === nestedListPos
-          ) {
-            return null;
-          }
-          const tr = state.tr;
-          tr.delete(deleteFrom, deleteTo);
-          const mappedInsert = tr.mapping.map(nestedListPos + 1);
-          tr.insert(mappedInsert, source.node);
-          setSelectionNearInsert(tr, mappedInsert);
-          return tr;
-        }
-
-        const listTypeName = target.listType ?? source.listType ?? 'bulletList';
-        const listNodeType = schema.nodes[listTypeName];
-        if (!listNodeType) return null;
-
-        const wrapped = listNodeType.create(null, [source.node]);
-        const insertPosOriginal = target.endPos - 1;
-        const tr = state.tr;
-        tr.delete(deleteFrom, deleteTo);
-        const mappedInsert = tr.mapping.map(insertPosOriginal);
-        tr.insert(mappedInsert, wrapped);
-        setSelectionNearInsert(tr, mappedInsert + 1);
-        return tr;
-      }
-
-      // placement === 'before' | 'after' sibling inside target's list
-      const insertPosOriginal =
-        placement === 'before' ? target.pos : target.endPos;
-      if (
-        insertPosOriginal === source.pos ||
-        insertPosOriginal === source.endPos
-      ) {
-        return null;
-      }
-
-      const tr = state.tr;
-      tr.delete(deleteFrom, deleteTo);
-      const mappedInsert = tr.mapping.map(insertPosOriginal);
-      tr.insert(mappedInsert, source.node);
-      setSelectionNearInsert(tr, mappedInsert);
-      return tr;
-    }
-
-    // Moving a listItem onto a top-level block or indentable task: wrap in its own list
-    const listTypeName = source.listType ?? 'bulletList';
-    const listNodeType = schema.nodes[listTypeName];
-    if (!listNodeType) return null;
-
-    const insertPosOriginal =
-      placement === 'before' ? target.pos : target.subtreeEndPos;
-    const wrapped = listNodeType.create(null, [source.node]);
-
-    const tr = state.tr;
-    tr.delete(deleteFrom, deleteTo);
-    const mappedInsert = tr.mapping.map(insertPosOriginal);
-    tr.insert(mappedInsert, wrapped);
-    setSelectionNearInsert(tr, mappedInsert + 1);
-    return tr;
-  }
-
-  // ── 3. Standard top-level block ────────────────────────────────────────────
-  if (target.kind === 'listItem') {
-    const canConvertToListItem =
-      (source.node.type.name === 'paragraph' ||
-        source.node.type.name === 'heading') &&
-      Boolean(schema.nodes.listItem) &&
-      Boolean(schema.nodes.paragraph);
-
-    if (canConvertToListItem) {
-      const listItemType = schema.nodes.listItem;
-      const paragraphType = schema.nodes.paragraph;
-      const converted = listItemType.create(null, [
-        paragraphType.create(null, source.node.content),
-      ]);
-
-      if (placement === 'inside') {
-        const nestedListPos = findFirstNestedListPos(target.node, target.pos);
-        const tr = state.tr;
-        tr.delete(source.pos, source.endPos);
-        if (nestedListPos !== null) {
-          const mappedInsert = tr.mapping.map(nestedListPos + 1);
-          tr.insert(mappedInsert, converted);
-          setSelectionNearInsert(tr, mappedInsert);
-          return tr;
-        }
-        const listTypeName = target.listType ?? 'bulletList';
-        const listNodeType = schema.nodes[listTypeName];
-        if (!listNodeType) return null;
-        const wrapped = listNodeType.create(null, [converted]);
-        const mappedInsert = tr.mapping.map(target.endPos - 1);
-        tr.insert(mappedInsert, wrapped);
-        setSelectionNearInsert(tr, mappedInsert + 1);
-        return tr;
-      }
-
-      const insertPosOriginal =
-        placement === 'before' ? target.pos : target.endPos;
-      const tr = state.tr;
-      tr.delete(source.pos, source.endPos);
-      const mappedInsert = tr.mapping.map(insertPosOriginal);
-      tr.insert(mappedInsert, converted);
-      setSelectionNearInsert(tr, mappedInsert);
-      return tr;
-    }
-
-    // Non-convertible block (code block, quote, divider, hub): place before/after enclosing list
-    const insertPosOriginal =
-      placement === 'before' ? target.rootBlockPos : target.rootBlockEndPos;
-    if (
-      insertPosOriginal === source.pos ||
-      insertPosOriginal === source.endPos
-    ) {
-      return null;
-    }
-    const tr = state.tr;
-    tr.delete(source.pos, source.endPos);
-    const mappedInsert = tr.mapping.map(insertPosOriginal);
-    tr.insert(mappedInsert, source.node);
-    setSelectionNearInsert(tr, mappedInsert);
-    return tr;
-  }
-
-  // Standard block -> standard block or indentable block
-  const insertPosOriginal =
-    placement === 'before' ? target.pos : target.subtreeEndPos;
   if (
-    insertPosOriginal === source.pos ||
-    insertPosOriginal === source.endPos
+    source.node.type.name === 'paragraph' ||
+    source.node.type.name === 'heading'
   ) {
+    const para =
+      source.node.type.name === 'paragraph'
+        ? source.node
+        : schema.nodes.paragraph.create(null, source.node.content);
+    return targetItemKind === 'taskItem'
+      ? schema.nodes.taskItem.create({ checked: false }, para)
+      : schema.nodes.listItem.create(null, para);
+  }
+
+  return null;
+}
+
+function buildFlatIndentMoveTransaction(
+  state: EditorState,
+  source: MovableBlockRef,
+  target: MovableBlockRef,
+  placement: DropPlacement,
+  flatIndent?: FlatIndentConfig
+): Transaction | null {
+  if (placement === 'inside') {
+    if (target.kind !== 'flatIndent') return null;
+    const allowed = flatIndent?.canNest
+      ? flatIndent.canNest(source.node, target.node)
+      : canGroupFlatNodes(source.node, target.node, flatIndent);
+    if (!allowed) {
+      return null;
+    }
+  }
+
+  const movedNodes: PMNode[] = [];
+  state.doc.forEach((child, offset) => {
+    if (offset >= source.pos && offset < source.endPos) {
+      movedNodes.push(child);
+    }
+  });
+  if (movedNodes.length === 0) return null;
+
+  const maxIndent = flatIndent?.maxIndent ?? DEFAULT_MAX_FLAT_INDENT;
+  const sourceBaseIndent =
+    flatIndent?.getIndent(source.node) ?? source.depth ?? 0;
+
+  let targetBaseIndent = 0;
+  if (placement === 'inside') {
+    const targetDepth = flatIndent?.getIndent(target.node) ?? target.depth ?? 0;
+    targetBaseIndent = Math.min(maxIndent, targetDepth + 1);
+  } else if (
+    target.kind === 'flatIndent' &&
+    canGroupFlatNodes(source.node, target.node, flatIndent)
+  ) {
+    targetBaseIndent = flatIndent?.getIndent(target.node) ?? target.depth ?? 0;
+  } else {
+    targetBaseIndent = 0;
+  }
+
+  const delta = targetBaseIndent - sourceBaseIndent;
+
+  const transformedNodes =
+    flatIndent && delta !== 0
+      ? movedNodes.map((n) => {
+          const cur = flatIndent.getIndent(n);
+          if (cur === null) return n;
+          const next = Math.max(0, Math.min(maxIndent, cur + delta));
+          return next === cur ? n : flatIndent.setIndent(n, next);
+        })
+      : movedNodes;
+
+  const contentToInsert = Fragment.fromArray(transformedNodes);
+
+  let insertPos: number;
+  if (placement === 'inside') {
+    insertPos = target.ownEndPos ?? target.pos + target.node.nodeSize;
+  } else if (placement === 'before') {
+    insertPos =
+      target.kind === 'listItem' || target.kind === 'taskItem'
+        ? (target.listPos ?? target.pos)
+        : target.pos;
+  } else {
+    insertPos =
+      target.kind === 'listItem' || target.kind === 'taskItem'
+        ? (target.listEndPos ?? target.endPos)
+        : target.endPos;
+  }
+
+  const deleteFrom = source.pos;
+  const deleteTo = source.endPos;
+
+  // Strictly inside source's own subtree -> invalid move
+  if (insertPos > deleteFrom && insertPos < deleteTo) {
     return null;
   }
 
   const tr = state.tr;
-  tr.delete(source.pos, source.endPos);
-  const mappedInsert = tr.mapping.map(insertPosOriginal);
-  tr.insert(mappedInsert, source.node);
-  setSelectionNearInsert(tr, mappedInsert);
+  let movedApproxPos: number;
+
+  if (insertPos === deleteFrom || insertPos === deleteTo) {
+    // Adjacent nesting (e.g. nesting item B directly under item A right above it)
+    // or in-place outdenting of a trailing child only changes indentation levels.
+    if (delta === 0) return null;
+    tr.replaceWith(deleteFrom, deleteTo, contentToInsert);
+    movedApproxPos = deleteFrom + 1;
+  } else if (insertPos > deleteTo) {
+    tr.insert(insertPos, contentToInsert);
+    tr.delete(deleteFrom, deleteTo);
+    movedApproxPos = insertPos - (deleteTo - deleteFrom) + 1;
+  } else {
+    tr.delete(deleteFrom, deleteTo);
+    tr.insert(insertPos, contentToInsert);
+    movedApproxPos = insertPos + 1;
+  }
+
+  const clamped = Math.max(1, Math.min(movedApproxPos, tr.doc.content.size - 1));
+  try {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(clamped)));
+  } catch {
+    // Safe fallback if moved node is an atom
+  }
+
   return tr;
 }
 
 /**
- * Dispatches an atomic block/listItem/subtree move transaction on the editor view.
+ * Pure ProseMirror transaction builder for block, nested list-item, and
+ * flat-indented subtree moves, including creating parent/child hierarchies
+ * when `placement === 'inside'`.
  */
+export function buildMoveTransaction(
+  state: EditorState,
+  source: MovableBlockRef,
+  target: MovableBlockRef,
+  placement: DropPlacement,
+  flatIndent?: FlatIndentConfig
+): Transaction | null {
+  if (target.pos >= source.pos && target.endPos <= source.endPos) {
+    return null;
+  }
+
+  if (source.kind === 'flatIndent') {
+    return buildFlatIndentMoveTransaction(
+      state,
+      source,
+      target,
+      placement,
+      flatIndent
+    );
+  }
+
+  const { schema } = state;
+  let insertPos = placement === 'before' ? target.pos : target.endPos;
+  let contentToInsert: PMNode | Fragment | null = null;
+  let sameTargetList =
+    source.listPos !== undefined &&
+    target.listPos !== undefined &&
+    source.listPos === target.listPos;
+
+  const targetListItemKind: 'listItem' | 'taskItem' | null =
+    target.kind === 'listItem' || target.kind === 'taskItem'
+      ? target.kind
+      : null;
+
+  if (placement === 'inside') {
+    if (!targetListItemKind) return null;
+
+    let existingNestedListPos: number | null = null;
+    let existingNestedListType:
+      | 'bulletList'
+      | 'orderedList'
+      | 'taskList'
+      | null = null;
+
+    target.node.forEach((child, offset) => {
+      if (
+        existingNestedListPos === null &&
+        LIST_NODE_NAMES.has(child.type.name)
+      ) {
+        existingNestedListPos = target.pos + 1 + offset;
+        existingNestedListType = child.type.name as
+          | 'bulletList'
+          | 'orderedList'
+          | 'taskList';
+      }
+    });
+
+    const nestedListTypeName =
+      existingNestedListType ?? target.listType ?? 'bulletList';
+    const targetItemKind =
+      nestedListTypeName === 'taskList' ? 'taskItem' : 'listItem';
+    const itemToInsert = buildListItemNode(state, source, targetItemKind);
+    if (!itemToInsert) return null;
+
+    sameTargetList =
+      existingNestedListPos !== null &&
+      source.listPos === existingNestedListPos;
+
+    if (sameTargetList && source.listChildCount === 1) {
+      return null;
+    }
+
+    if (existingNestedListPos !== null) {
+      insertPos = existingNestedListPos + 1;
+      contentToInsert = itemToInsert;
+    } else {
+      const listNodeType = schema.nodes[nestedListTypeName];
+      if (!listNodeType) return null;
+      insertPos = target.endPos - 1;
+      contentToInsert = listNodeType.create(null, itemToInsert);
+    }
+  } else if (source.kind !== 'block' && targetListItemKind) {
+    contentToInsert = buildListItemNode(state, source, targetListItemKind);
+  } else if (source.kind !== 'block' && !targetListItemKind) {
+    contentToInsert = source.node.content;
+  } else if (source.kind === 'block' && !targetListItemKind) {
+    contentToInsert = source.node;
+  } else if (source.kind === 'block' && targetListItemKind) {
+    const converted = buildListItemNode(state, source, targetListItemKind);
+    if (converted) {
+      contentToInsert = converted;
+    } else if (target.listPos !== undefined && target.listEndPos !== undefined) {
+      insertPos = placement === 'before' ? target.listPos : target.listEndPos;
+      contentToInsert = source.node;
+    }
+  }
+
+  if (!contentToInsert) return null;
+
+  let deleteFrom = source.pos;
+  let deleteTo = source.endPos;
+  if (
+    source.kind !== 'block' &&
+    source.listPos !== undefined &&
+    source.listEndPos !== undefined &&
+    source.listChildCount === 1 &&
+    !sameTargetList
+  ) {
+    deleteFrom = source.listPos;
+    deleteTo = source.listEndPos;
+  }
+
+  if (insertPos >= deleteFrom && insertPos <= deleteTo) {
+    return null;
+  }
+
+  const tr = state.tr;
+
+  if (insertPos >= deleteTo) {
+    tr.insert(insertPos, contentToInsert);
+    tr.delete(deleteFrom, deleteTo);
+  } else {
+    tr.delete(deleteFrom, deleteTo);
+    tr.insert(insertPos, contentToInsert);
+  }
+
+  const movedApproxPos =
+    insertPos >= deleteTo
+      ? insertPos - (deleteTo - deleteFrom) + 1
+      : insertPos + 1;
+  const clamped = Math.max(1, Math.min(movedApproxPos, tr.doc.content.size - 1));
+  try {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(clamped)));
+  } catch {
+    // Safe fallback if moved node is a leaf like horizontalRule
+  }
+
+  return tr;
+}
+
 export function moveDraggableBlock(
   view: EditorView,
   source: DraggableBlock,
   target: DraggableBlock,
   placement: DropPlacement,
+  flatIndent?: FlatIndentConfig
 ): boolean {
-  const tr = buildMoveTransaction(view.state, source, target, placement);
+  const tr = buildMoveTransaction(
+    view.state,
+    source,
+    target,
+    placement,
+    flatIndent
+  );
   if (!tr) return false;
-  tr.scrollIntoView();
   view.dispatch(tr);
   view.focus();
   return true;
 }
-
-/** Backwards-compatible alias */
-export const moveTopLevelBlock = moveDraggableBlock;
-
-export interface KeyboardBlockMoveOptions {
-  onMoveFeedback?: (message: string) => void;
-}
-
-/**
- * WCAG 2.2 AA keyboard parity for block dragging:
- * Alt + ArrowUp / Alt + ArrowDown moves the active block, task subtree, or list item cleanly.
- */
-export const KeyboardBlockMove = Extension.create<KeyboardBlockMoveOptions>({
-  name: 'keyboardBlockMove',
-
-  addOptions() {
-    return {
-      onMoveFeedback: undefined,
-    };
-  },
-
-  addKeyboardShortcuts() {
-    const moveCurrent = (direction: 'up' | 'down'): boolean => {
-      const { editor } = this;
-      const { view, state } = editor;
-      if (view.composing) return false;
-
-      const blocks = getDraggableBlocks(view);
-      if (blocks.length < 2) return false;
-
-      const selPos = state.selection.from;
-      // Pick the deepest/innermost draggable block containing the selection
-      let activeIdx = -1;
-      for (let i = 0; i < blocks.length; i += 1) {
-        const b = blocks[i];
-        if (selPos >= b.pos && selPos <= b.endPos) {
-          activeIdx = i;
-        }
-      }
-      if (activeIdx === -1) return false;
-
-      const active = blocks[activeIdx];
-      let target: DraggableBlock | undefined;
-
-      if (direction === 'up') {
-        for (let i = activeIdx - 1; i >= 0; i -= 1) {
-          const cand = blocks[i];
-          if (isDescendantOf(cand, active)) continue;
-          // If inside a listItem or indentable, prefer moving past a previous sibling at same parent
-          if (active.kind === 'listItem') {
-            if (cand.listPos === active.listPos) {
-              target = cand;
-              break;
-            }
-            if (cand.pos === active.parentPos) continue;
-          }
-          target = cand;
-          break;
-        }
-      } else {
-        for (let i = activeIdx + 1; i < blocks.length; i += 1) {
-          const cand = blocks[i];
-          if (isDescendantOf(cand, active)) continue;
-          if (active.kind === 'listItem' && cand.listPos === active.listPos) {
-            target = cand;
-            break;
-          }
-          target = cand;
-          break;
-        }
-      }
-
-      if (!target) return false;
-
-      const moved = moveDraggableBlock(
-        view,
-        active,
-        target,
-        direction === 'up' ? 'before' : 'after',
-      );
-      if (moved) {
-        this.options.onMoveFeedback?.(`Moved block ${direction}`);
-      }
-      return moved;
-    };
-
-    return {
-      'Alt-ArrowUp': () => moveCurrent('up'),
-      'Alt-ArrowDown': () => moveCurrent('down'),
-    };
-  },
-});
