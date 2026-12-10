@@ -1,6 +1,6 @@
 # Note Can Do UX & UI Rules (Living Document)
 
-Short, concrete interaction and visual rules that govern how Note Can Do looks and behaves. These work alongside the broader engineering standards in [`PROJECT_RULES.md`](./PROJECT_RULES.md). Add a rule whenever real usage reveals a quirk, and check new features against both documents before shipping.
+Short, concrete interaction and visual rules that govern how Note Can Do looks and behaves. These work alongside the broader engineering standards in [`PROJECT_RULES.md`](./PROJECT_RULES.md) and the shared editor boundary in [`FOLIO_EDITOR_CONTRACT.md`](./FOLIO_EDITOR_CONTRACT.md). Add a rule whenever real usage reveals a quirk, and check new features against all three documents before shipping.
 
 ---
 
