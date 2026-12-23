@@ -544,7 +544,6 @@ export function FolioNoteBody({
           onJsonChange={handleJsonChange}
           documentKey={tab.id}
           disableBuiltInTaskList
-          showMarkdownToggle={false}
           flatIndent={ncdFlatIndentConfig}
           imageAdapter={ncdImageStore}
           extraExtensions={extraExtensions}

@@ -377,6 +377,7 @@ export function docBlocksToTiptap(blocks: DocBlock[]): JSONContent {
           attrs: {
             blockId: blk.id,
             images: Array.isArray(blk.images) ? blk.images : [],
+            caption: blk.galleryCaption ?? '',
           },
         });
         break;
@@ -639,14 +640,27 @@ export function tiptapToDocBlocks(
         const rawImages = Array.isArray(node.attrs?.images)
           ? (node.attrs.images as DocGalleryImage[])
           : [];
+        const rawCaption =
+          typeof node.attrs?.caption === 'string'
+            ? node.attrs.caption.trim()
+            : '';
         if (rawImages.length > 0) {
-          out.push({
+          const galleryBlock: DocBlock = {
             id,
             type: 'image-gallery',
-            text: rawImages.map((img) => img.alt).filter(Boolean).join(', '),
+            text:
+              rawCaption ||
+              rawImages
+                .map((img) => img.caption || img.alt)
+                .filter(Boolean)
+                .join(', '),
             indent: 0,
             images: rawImages,
-          });
+          };
+          if (rawCaption) {
+            galleryBlock.galleryCaption = rawCaption;
+          }
+          out.push(galleryBlock);
         }
         break;
       }
@@ -694,6 +708,7 @@ export function computeBlocksSignature(blocks: DocBlock[]): string {
       b.meta ?? null,
       b.hubConfig ?? null,
       b.images ?? null,
+      b.galleryCaption ?? null,
       b.listStyle ?? null,
       b.listStart ?? null,
     ]),

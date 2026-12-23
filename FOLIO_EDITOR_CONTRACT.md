@@ -8,7 +8,6 @@ Shared engineering contract between **Folio** (`jaypettitt/Folio`, canonical hom
 
 - **Canonical package:** `src/folio-editor/` in `jaypettitt/Folio`.
 - **Sync direction:** Build and test editor upgrades in **Folio** first, push to GitHub, then sync `src/folio-editor/` into host apps (such as Note Can Do).
-- **Ongoing sync cadence (keep both repos in lockstep):** Whenever starting editor, adapter, or writing-experience work in a host app (such as Note Can Do), proactively check `jaypettitt/Folio` (`main`) for newer commits and sync `src/folio-editor/` if Folio is ahead so bug fixes and UX improvements flow continuously without drift.
 - **No host forks:** Never place Note Can Do–specific logic, types, or imports inside `src/folio-editor/`. Host-specific nodes, storage adapters, and overlays belong in the host app's adapter folder (e.g. `src/components/editor/folioAdapter/`).
 
 ---
@@ -28,11 +27,11 @@ Changes to `FolioEditor` and `src/folio-editor/index.ts` must preserve backwards
 
 | Capability | Contract |
 |---|---|
-| **Dual content modes** | Markdown (`value` / `onChange`) **and** structured ProseMirror JSON (`jsonValue` / `onJsonChange`) with `documentKey` for clean document switching without clobbering cursor state on local edits. |
-| **Host extension slots** | `extraExtensions`, `disableBuiltInTaskList`, `extraToolbarActions`, `renderOverlay`, `onEditorReady`, `embedded`, `showMarkdownToggle`. |
+| **Structured JSON content** | Controlled ProseMirror / Tiptap JSON (`jsonValue` / `onJsonChange`) with `documentKey` for clean document switching without clobbering cursor state on local edits. |
+| **Host extension slots** | `extraExtensions`, `disableBuiltInTaskList`, `extraToolbarActions`, `renderOverlay`, `onEditorReady`, `embedded`. |
 | **Pluggable image storage** | `imageAdapter` (`uploadFile`, `resolveSrc`, optional `registerDataUrl` / `toMarkdownSrc`), defaulting to `createLocalImageStore()`. |
 | **Schema-agnostic flat-indent drag** | `flatIndent` (`getIndent`, `setIndent`, optional `maxIndent`, `canGroup`, `canNest`, `getIndentOffset`) so flat indented blocks (like Note Can Do tasks) share the same drag-and-drop engine as nested lists. |
-| **User customization** | `toolbarPrefs`, `onOpenCustomizeToolbar`, `toolbarConfig` presets, and `themeConfig` / `--folio-*` CSS tokens. |
+| **User customization** | `toolbarPrefs`, `onOpenCustomizeToolbar`, `toolbarConfig` presets (`all`, `minimal`), and `themeConfig` / `--folio-*` CSS tokens. |
 
 ---
 
@@ -40,20 +39,19 @@ Changes to `FolioEditor` and `src/folio-editor/index.ts` must preserve backwards
 
 Any change to `src/folio-editor/` must preserve:
 
-- **WYSIWYG + Markdown flow:** Markdown typing shortcuts work seamlessly without forcing users into raw Markdown.
-- **Click-anywhere blank canvas:** Clicking empty space below the last block focuses the end of the document (or appends a fresh paragraph when ending on a non-text block), without stealing drags or interactive controls.
+- **WYSIWYG + typing shortcuts:** Familiar Markdown-style typing shortcuts (`#`, `- `, `1.`, `a.`, `(a)`, `i.`, `1.1`, `[ ] `, `> `, ```` ``` ````) and clipboard Markdown paste work seamlessly without forcing users into raw syntax.
 - **Smart inline phrase drop:** Dragging highlighted text tidies spaces automatically (no double or missing spaces; respects punctuation and non-space-delimited scripts like CJK/Thai).
 - **Full-height grab handles:** Grab handles span their block's own height (with a subtle vertical guide rail on tall blocks `> 44px`), stay reachable with zero hover dead zone, mirror in RTL, and offer a click menu for block actions.
 - **Parent/child hierarchy dragging:** Reordering, nesting (`inside`), outdenting, cycle prevention, empty-list cleanup, and intact subtree movement for nested lists (`bulletList`, `orderedList`, `taskList`) and `flatIndent` blocks.
-- **Justified image collages:** Pasting, dropping, or inserting multiple images automatically lays them out into a clean justified collage with lightbox viewing and alt-text editing (no resize handles).
+- **Uncropped single images & justified collages:** Single images render uncropped with a visible optional `<figcaption>`; multi-image collages pack into clean justified rows with per-image captions tucked behind hover/lightbox controls and an optional shared collage caption. Accessible alt text never double-reads visible captions.
 - **Accessibility, BiDi & atomic undo:** `Auto` / `LTR` / `RTL` direction support, keyboard block moves (`Alt+↑` / `Alt+↓`), focus-trapped modals, polite `aria-live` announcements, and single-step `Ctrl/Cmd+Z` undo for every drag or drop.
 
 ---
 
 ## 5. Responsibility Split
 
-- **Folio (`src/folio-editor/`) owns:** Rich-text editing, Markdown shortcuts, click-anywhere surface interaction, grab handles, drag-and-drop engine, justified image collages, lightbox/link modals, toolbar & theme primitives, and unit tests in `src/folio-editor/__tests__/`.
-- **Host apps (e.g. Note Can Do) own:** Persistence/sync (IndexedDB, localStorage, Firestore, Drive), note hierarchy, custom task semantics (one-way parent/child completion, recurring schedules, task metadata), Task Hubs, wiki-links, and version history.
+- **Folio (`src/folio-editor/`) owns:** Rich-text editing, typing shortcuts, styled ordered lists, grab handles, drag-and-drop engine, single-image & collage layouts with captions/alt text, lightbox/link modals, toolbar & theme primitives, Markdown import/export converters, and unit tests in `src/folio-editor/__tests__/`.
+- **Host apps (e.g. Note Can Do) own:** Persistence/sync (IndexedDB, localStorage, Firestore, Drive), portable HTML export/import, note hierarchy, custom task semantics (one-way parent/child completion, recurring schedules, task metadata), Task Hubs, wiki-links, and version history.
 
 ---
 
@@ -70,8 +68,7 @@ Host apps embedding `src/folio-editor/` should provide compatible versions of th
 
 ## 7. Sync Checklist (When Pulling Folio into a Host App)
 
-1. Check `jaypettitt/Folio` (`main`) before beginning editor-related work in the host app (or whenever a Folio fix lands) so both repos stay continuously in sync.
-2. Confirm `npm test` and `npm run lint` pass in Folio first.
-3. Replace the host app's `src/folio-editor/` directory cleanly with Folio's latest `src/folio-editor/`.
-4. Compare the **Runtime Peer Dependencies** list above against the host's `package.json` for any newly added or upgraded MIT packages.
-5. Run `npm test`, `npm run lint`, and `npm run build` in the host app to verify both Folio's test suite and the host adapter bridge pass together.
+1. Confirm `npm test` and `npm run lint` pass in Folio first.
+2. Replace the host app's `src/folio-editor/` directory cleanly with Folio's latest `src/folio-editor/`.
+3. Compare the **Runtime Peer Dependencies** list above against the host's `package.json` for any newly added or upgraded MIT packages.
+4. Run `npm test`, `npm run lint`, and `npm run build` in the host app to verify both Folio's test suite and the host adapter bridge pass together.

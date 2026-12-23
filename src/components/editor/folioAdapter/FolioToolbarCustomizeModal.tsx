@@ -72,7 +72,7 @@ export function FolioToolbarCustomizeModal({
         </div>
 
         <div className="mt-3 flex items-center gap-2">
-          {(['all', 'minimal', 'markdown'] as const).map((preset) => (
+          {(['all', 'minimal'] as const).map((preset) => (
             <button
               key={preset}
               type="button"
@@ -91,10 +91,7 @@ export function FolioToolbarCustomizeModal({
         <div className="mt-4 max-h-72 space-y-3 overflow-y-auto pr-1">
           {TOOLBAR_GROUPS.map((group) => {
             const items = TOOLBAR_ITEMS.filter(
-              (it) =>
-                it.group === group.id &&
-                it.id !== 'taskList' &&
-                it.id !== 'markdownToggle',
+              (it) => it.group === group.id && it.id !== 'taskList',
             );
             if (items.length === 0) return null;
             return (

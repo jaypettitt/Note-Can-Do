@@ -16,6 +16,7 @@ export interface DocGalleryImage {
   id: string;
   src: string;
   alt: string;
+  caption?: string;
   aspectRatio: number;
 }
 
@@ -96,6 +97,8 @@ export interface DocBlock {
   hubConfig?: TaskHubConfig;
   /** Justified image gallery payload used when type === 'image-gallery' */
   images?: DocGalleryImage[];
+  /** Optional shared collage caption when type === 'image-gallery' */
+  galleryCaption?: string;
   /** Numbering style used when type === 'numbered' (omitted for default decimal) */
   listStyle?: OrderedListStyle;
   /** Custom starting number (> 1) on the first item of a numbered list */
