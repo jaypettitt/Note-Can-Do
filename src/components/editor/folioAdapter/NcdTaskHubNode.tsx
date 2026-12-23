@@ -12,24 +12,32 @@ import { useNcdEditorContext } from './NcdEditorContext';
 /**
  * Atomic Tiptap NodeView that embeds Note Can Do's live EmbeddedTaskHub
  * cleanly inside the Folio rich-text document flow.
+ *
+ * Uses `stopEvent: () => true` and `ignoreMutation: () => true` so ProseMirror
+ * never intercepts clicks, focus, text selection, or keystrokes inside the
+ * Task Hub's title input, filter controls, or task checkboxes, and routes title
+ * and config updates directly through `updateAttributes` so typing never
+ * triggers a full-document `setContent` remount.
  */
-function NcdTaskHubView({ node, deleteNode }: NodeViewProps) {
+function NcdTaskHubView({ node, updateAttributes, deleteNode }: NodeViewProps) {
   const ctx = useNcdEditorContext();
   if (!ctx) return null;
 
   const blockId = (node.attrs.blockId as string | null) ?? '';
   const liveBlock = ctx.tab.blocks.find((b) => b.id === blockId);
   const title =
-    liveBlock?.text ?? (node.attrs.title as string | undefined) ?? 'Task Hub';
+    (node.attrs.title as string | undefined) ?? liveBlock?.text ?? 'Task Hub';
   const hubConfig: TaskHubConfig =
-    liveBlock?.hubConfig ??
     (node.attrs.hubConfig as TaskHubConfig | undefined) ??
+    liveBlock?.hubConfig ??
     createDefaultTaskHubConfig();
-  const effectiveBlock = liveBlock ?? {
-    id: blockId || 'hub_temp',
-    type: 'task-hub' as const,
+  const effectiveBlock = {
+    ...(liveBlock ?? {
+      id: blockId || 'hub_temp',
+      type: 'task-hub' as const,
+      indent: 0,
+    }),
     text: title,
-    indent: 0,
     hubConfig,
   };
 
@@ -38,7 +46,7 @@ function NcdTaskHubView({ node, deleteNode }: NodeViewProps) {
       as="div"
       data-type="ncd-task-hub"
       contentEditable={false}
-      className="my-4 select-none"
+      className="my-4"
     >
       <EmbeddedTaskHub
         hostTab={ctx.tab}
@@ -47,10 +55,10 @@ function NcdTaskHubView({ node, deleteNode }: NodeViewProps) {
         allTags={ctx.allTags}
         allCollatedTasks={ctx.allCollatedTasks}
         onRenameHub={(nextTitle: string) => {
-          if (blockId) ctx.onRenameHub(blockId, nextTitle);
+          updateAttributes({ title: nextTitle });
         }}
         onUpdateConfig={(patch) => {
-          if (blockId) ctx.onUpdateTaskHubConfig(ctx.tab.id, blockId, patch);
+          updateAttributes({ hubConfig: { ...hubConfig, ...patch } });
         }}
         onRemoveHub={() => {
           deleteNode();
@@ -69,7 +77,7 @@ export const NcdTaskHubNode = Node.create({
   name: 'ncdTaskHub',
   group: 'block',
   atom: true,
-  selectable: true,
+  selectable: false,
   draggable: false,
 
   addAttributes() {
@@ -98,6 +106,9 @@ export const NcdTaskHubNode = Node.create({
   },
 
   addNodeView() {
-    return ReactNodeViewRenderer(NcdTaskHubView);
+    return ReactNodeViewRenderer(NcdTaskHubView, {
+      stopEvent: () => true,
+      ignoreMutation: () => true,
+    });
   },
 });

@@ -5,9 +5,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { ChevronRight, Cloud, ListChecks, Menu, Undo2, X } from 'lucide-react';
+import { ChevronRight, Cloud, Menu, Undo2, X } from 'lucide-react';
 import { DeleteTabModal } from './components/DeleteTabModal';
-import { DocSidebar, type EditorVariantId } from './components/DocSidebar';
+import { DocSidebar } from './components/DocSidebar';
 import { DocumentEditor } from './components/DocumentEditor';
 import { DriveSyncModal } from './components/DriveSyncModal';
 import {
@@ -30,23 +30,12 @@ import { useCloudSync } from './hooks/useCloudSync';
 import { useDocWorkspace } from './hooks/useDocWorkspace';
 import { en } from './i18n/en';
 import { initAuth } from './storage/googleAuth';
+import type { DocBlock } from './types/doc';
 
 interface UndoToastState {
   id: number;
   message: string;
   showUndo: boolean;
-}
-
-const EDITOR_VARIANT_STORAGE_KEY = 'draftline_editor_variant_v1';
-
-function loadInitialEditorVariant(): EditorVariantId {
-  try {
-    const saved = window.localStorage.getItem(EDITOR_VARIANT_STORAGE_KEY);
-    if (saved === 'blocks' || saved === 'folio') return saved;
-  } catch {
-    // Ignore storage read restrictions
-  }
-  return 'blocks';
 }
 
 export default function App() {
@@ -64,15 +53,11 @@ export default function App() {
     deleteTab,
     archiveTab,
     restoreArchivedTab,
-    archiveCompletedTasks,
-    restoreArchivedTask,
-    restoreArchivedTaskSection,
+    clearCompletedTasks,
     saveNoteCheckpoint,
-    restoreNoteVersion,
+    restoreNoteSnapshot,
     reorderTabs,
     updateTabBlocks,
-    reorderBlocks,
-    insertTaskHubBlock,
     updateTaskHubConfig,
     toggleTask,
     resetChecklist,
@@ -100,17 +85,6 @@ export default function App() {
     null,
   );
   const [undoToast, setUndoToast] = useState<UndoToastState | null>(null);
-  const [editorVariant, setEditorVariant] = useState<EditorVariantId>(() =>
-    loadInitialEditorVariant(),
-  );
-  const handleSelectEditorVariant = useCallback((next: EditorVariantId) => {
-    setEditorVariant(next);
-    try {
-      window.localStorage.setItem(EDITOR_VARIANT_STORAGE_KEY, next);
-    } catch {
-      // Ignore storage write restrictions
-    }
-  }, []);
   const [portabilityOpen, setPortabilityOpen] = useState(false);
   const [driveModalOpen, setDriveModalOpen] = useState(false);
   const [driveUser, setDriveUser] = useState<User | null>(null);
@@ -240,7 +214,10 @@ export default function App() {
     if (!activeTab) return [];
     return getTabAncestors(data.tabs, activeTab.id).map((t) => ({
       id: t.id,
-      label: t.title || en.editor.untitledTab,
+      label:
+        t.id === ARCHIVE_TAB_ID && t.title === 'Archive'
+          ? 'Trash'
+          : t.title || en.editor.untitledTab,
     }));
   }, [activeTab, data.tabs]);
 
@@ -316,11 +293,21 @@ export default function App() {
     }
 
     if (summary) {
-      const subSuffix =
-        summary.subTabCount > 0
-          ? ` and ${summary.subTabCount} ${summary.subTabCount === 1 ? 'sub-note' : 'sub-notes'}`
-          : '';
-      showToast(`Deleted "${summary.tabTitle}"${subSuffix}.`, true);
+      if (summary.isArchive) {
+        showToast(
+          summary.subTabCount > 0 ? 'Emptied Trash.' : 'Removed empty Trash.',
+          true,
+        );
+      } else {
+        const subSuffix =
+          summary.subTabCount > 0
+            ? ` and ${summary.subTabCount} ${summary.subTabCount === 1 ? 'sub-note' : 'sub-notes'}`
+            : '';
+        showToast(
+          `Permanently deleted "${summary.tabTitle}"${subSuffix}.`,
+          true,
+        );
+      }
     }
   };
 
@@ -344,7 +331,7 @@ export default function App() {
         setActiveTabId(findFallbackTabId(movedSubtree));
       }
       showToast(
-        `Moved "${target.title || en.editor.untitledTab}" to Archive.`,
+        `Moved "${target.title || en.editor.untitledTab}" to Trash.`,
         true,
       );
     }
@@ -359,43 +346,17 @@ export default function App() {
       showToast(
         savedOrigin
           ? `Restored "${target.title || en.editor.untitledTab}" back to ${savedOrigin}.`
-          : `Restored "${target.title || en.editor.untitledTab}" from Archive.`,
+          : `Restored "${target.title || en.editor.untitledTab}" from Trash.`,
         true,
       );
     }
   };
 
-  const handleArchiveCompletedTasks = (tabId: string) => {
-    const count = archiveCompletedTasks(tabId);
+  const handleClearCompletedTasks = (tabId: string) => {
+    const count = clearCompletedTasks(tabId);
     if (count > 0) {
       showToast(
-        `Moved ${count} completed ${count === 1 ? 'task' : 'tasks'} to Archive → Completed Tasks.`,
-        true,
-      );
-    }
-  };
-
-  const handleRestoreArchivedTask = (
-    sourceArchiveTabId: string,
-    blockId: string,
-  ) => {
-    const res = restoreArchivedTask(sourceArchiveTabId, blockId);
-    if (res.restoredCount > 0) {
-      showToast(
-        `Restored ${res.restoredCount === 1 ? 'task' : `${res.restoredCount} tasks`} to "${res.destinationTitle}".`,
-        true,
-      );
-    }
-  };
-
-  const handleRestoreArchivedSection = (
-    sourceArchiveTabId: string,
-    headingBlockId: string,
-  ) => {
-    const res = restoreArchivedTaskSection(sourceArchiveTabId, headingBlockId);
-    if (res.restoredCount > 0) {
-      showToast(
-        `Restored ${res.restoredCount} ${res.restoredCount === 1 ? 'task' : 'tasks'} to "${res.destinationTitle}".`,
+        `Cleared ${count} completed ${count === 1 ? 'task' : 'tasks'} (saved in Version History).`,
         true,
       );
     }
@@ -406,8 +367,11 @@ export default function App() {
     showToast('Saved version checkpoint.', false);
   };
 
-  const handleRestoreNoteVersion = (tabId: string, versionId: string) => {
-    const didRestore = restoreNoteVersion(tabId, versionId);
+  const handleRestoreNoteSnapshot = (
+    tabId: string,
+    snapshot: { title: string; blocks: DocBlock[]; timestamp: string },
+  ) => {
+    const didRestore = restoreNoteSnapshot(tabId, snapshot);
     if (didRestore) {
       showToast('Restored earlier version of note.', true);
     }
@@ -417,6 +381,26 @@ export default function App() {
     deleteTag(tag);
     showToast(`Deleted tag #${tag}.`, true);
   };
+
+  const handleToggleTask = useCallback(
+    (tabId: string, blockId: string, source: 'inline' | 'hub' = 'inline') => {
+      const outcome = toggleTask(tabId, blockId);
+      if (outcome && source === 'hub') {
+        const label = outcome.taskText
+          ? outcome.taskText.length > 44
+            ? `“${outcome.taskText.slice(0, 44)}…”`
+            : `“${outcome.taskText}”`
+          : 'task';
+        const message = outcome.nowChecked
+          ? outcome.isRepeating
+            ? `Completed repeating ${label}.`
+            : `Completed ${label}.`
+          : `Reopened ${label}.`;
+        showToast(message, true);
+      }
+    },
+    [toggleTask, showToast],
+  );
 
   const handleImportMarkdown = (markdown: string, filename: string) => {
     const created = importMarkdownTab(markdown, filename);
@@ -441,7 +425,6 @@ export default function App() {
         onSelectTab={handleSelectTab}
         onJumpToHeading={handleJumpToBlock}
         onAddTab={handleAddTab}
-        onRenameTab={updateTabTitle}
         onToggleCollapse={toggleTabCollapsed}
         onOpenTabSettings={(tabId) =>
           setInspectorTarget({ kind: 'tab', tabId })
@@ -471,14 +454,12 @@ export default function App() {
           setActiveTabId('tab_root');
           showToast('Cleared workspace to a blank note.', true);
         }}
-        editorVariant={editorVariant}
-        onSelectEditorVariant={handleSelectEditorVariant}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Minimal Contextual Top Bar */}
-        <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-4 border-b border-[#E5E7EB]/80 bg-[#FFFFFF]/95 backdrop-blur-sm px-4 sm:px-6">
-          <div className="flex items-center gap-2 min-w-0">
+        <header className="sticky top-0 z-20 flex h-12 items-center justify-between gap-3 border-b border-[#E5E7EB]/80 bg-[#FFFFFF]/95 backdrop-blur-sm px-4 sm:px-6">
+          <div className="flex flex-1 items-center gap-2 min-w-0">
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
@@ -490,7 +471,7 @@ export default function App() {
 
             <nav
               aria-label="Breadcrumb"
-              className="flex items-center gap-1.5 text-xs sm:text-sm min-w-0"
+              className="flex flex-1 items-center gap-1.5 text-xs sm:text-sm min-w-0"
             >
               {breadcrumbs.map((crumb, idx) => {
                 const isLast = idx === breadcrumbs.length - 1;
@@ -534,17 +515,6 @@ export default function App() {
               <Cloud className="h-3.5 w-3.5 shrink-0 text-[#1D4ED8]" />
               <span className="hidden sm:inline">Sync</span>
             </button>
-
-            {activeTab && (
-              <button
-                type="button"
-                onClick={() => insertTaskHubBlock(activeTab.id)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-[#E5E7EB] bg-[#FAFAFB] px-3 py-1.5 text-xs font-medium text-[#374151] hover:border-[#D1D5DB] hover:bg-[#F3F4F6] hover:text-[#111827] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8]"
-              >
-                <ListChecks className="h-3.5 w-3.5 shrink-0 text-[#4B5563]" />
-                <span>{en.hub.insertButton}</span>
-              </button>
-            )}
           </div>
         </header>
 
@@ -562,12 +532,9 @@ export default function App() {
               onUpdateTitle={updateTabTitle}
               onUpdateTabMeta={updateTabMeta}
               onUpdateBlocks={updateTabBlocks}
-              onReorderBlocks={reorderBlocks}
-              onUpdateBlockMeta={updateBlockMeta}
               onUpdateTaskHubConfig={updateTaskHubConfig}
-              onInsertTaskHub={insertTaskHubBlock}
               onAddTagOption={addTagOption}
-              onToggleTask={toggleTask}
+              onToggleTask={handleToggleTask}
               onTogglePinTask={togglePinTask}
               onResetChecklist={resetChecklist}
               onOpenBlockMeta={(tabId, blockId) =>
@@ -577,14 +544,12 @@ export default function App() {
                 setInspectorTarget({ kind: 'tab', tabId })
               }
               onOpenVersionHistory={(tabId) => setHistoryTabId(tabId)}
-              onArchiveCompletedTasks={handleArchiveCompletedTasks}
+              onClearCompletedTasks={handleClearCompletedTasks}
               onRestoreArchivedNote={handleRestoreTab}
-              onRestoreArchivedTask={handleRestoreArchivedTask}
-              onRestoreArchivedSection={handleRestoreArchivedSection}
+              onDeleteTab={handleRequestDeleteTab}
               onJumpToTab={handleSelectTab}
               onJumpToBlock={handleJumpToBlock}
               onCreateSubNote={handleCreateSubNoteFromLink}
-              editorVariant={editorVariant}
             />
           )}
         </main>
@@ -608,7 +573,6 @@ export default function App() {
       <DeleteTabModal
         summary={deletionSummary}
         onCancel={() => setPendingDeleteTabId(null)}
-        onArchiveInstead={handleArchiveTab}
         onConfirmDelete={handleConfirmDeleteTab}
       />
 
@@ -633,7 +597,7 @@ export default function App() {
             : null
         }
         onSaveCheckpoint={handleSaveNoteCheckpoint}
-        onRestoreVersion={handleRestoreNoteVersion}
+        onRestoreSnapshot={handleRestoreNoteSnapshot}
         onClose={() => setHistoryTabId(null)}
       />
 

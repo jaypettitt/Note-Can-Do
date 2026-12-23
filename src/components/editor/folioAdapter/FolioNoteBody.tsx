@@ -1,34 +1,50 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from 'react';
 import type { JSONContent } from '@tiptap/core';
 import type { Editor } from '@tiptap/react';
-import { CheckSquare, ListChecks, Plus, X } from 'lucide-react';
+import { CheckSquare, ListChecks } from 'lucide-react';
 import {
   canCreateWikiSubNoteTitle,
   detectNewlyClosedWikiTitle,
   getInternalLinkSuggestions,
 } from '../../../domain/inlineLinks';
-import { createDefaultTaskHubConfig, createId } from '../../../domain/taskEngine';
+import {
+  createDefaultTaskHubConfig,
+  createId,
+  normalizeTag,
+} from '../../../domain/taskEngine';
 import {
   FolioEditor,
-  TOOLBAR_GROUPS,
-  TOOLBAR_ITEMS,
-  TOOLBAR_STORAGE_KEY,
   applyToolbarPreset,
-  getActiveToolbarPreset,
-  parseToolbarPreferences,
-  tEditor,
   type FlatIndentConfig,
   type ToolbarItemId,
   type ToolbarPreferences,
   type ToolbarPresetId,
 } from '../../../folio-editor';
+import {
+  loadFolioToolbarPrefs,
+  saveFolioToolbarPrefs,
+} from '../../../storage/uiPrefsStore';
 import type {
+  BlockMetadata,
   CollatedTask,
   DocBlock,
   DocTab,
   TaskHubConfig,
 } from '../../../types/doc';
-import { getInlineWikiQuery } from '../editorMarkdown';
+import { getInlineTagQuery, getInlineWikiQuery } from '../editorMarkdown';
+import {
+  FolioInlinePopovers,
+  type InlineTagMenuState,
+  type InlineWikiMenuState,
+} from './FolioInlinePopovers';
+import { FolioToolbarCustomizeModal } from './FolioToolbarCustomizeModal';
 import { NcdEditorContext } from './NcdEditorContext';
 import { NcdTaskHubNode } from './NcdTaskHubNode';
 import { NcdTaskNode } from './NcdTaskNode';
@@ -37,7 +53,13 @@ import {
   docBlocksToTiptap,
   tiptapToDocBlocks,
 } from './docBlockBridge';
-import { NcdBlockIdentity, NcdWikiLinkPlugin } from './ncdExtensions';
+import {
+  NcdBlockIdentity,
+  NcdInlineTagPlugin,
+  NcdWikiLinkPlugin,
+  attachInlineTagInEditor,
+  isTaggableProseMirrorNode,
+} from './ncdExtensions';
 import { ensureNcdImagesHydrated, ncdImageStore } from './ncdImageAdapter';
 
 interface FolioNoteBodyProps {
@@ -52,7 +74,11 @@ interface FolioNoteBodyProps {
     tabId: string,
     updater: (blocks: DocBlock[]) => DocBlock[],
   ) => void;
-  onToggleTask: (tabId: string, blockId: string) => void;
+  onToggleTask: (
+    tabId: string,
+    blockId: string,
+    source?: 'inline' | 'hub',
+  ) => void;
   onTogglePinTask: (tabId: string, blockId: string) => void;
   onResetChecklist: (tabId: string, parentBlockId: string) => void;
   onOpenBlockMeta: (tabId: string, blockId: string) => void;
@@ -61,6 +87,7 @@ interface FolioNoteBodyProps {
     blockId: string,
     patch: Partial<TaskHubConfig>,
   ) => void;
+  onAddTagOption?: (rawTag: string) => string;
   onJumpToTab: (tabId: string) => void;
   onJumpToBlock: (tabId: string, blockId: string) => void;
   onCreateSubNote?: (
@@ -68,9 +95,9 @@ interface FolioNoteBodyProps {
     title: string,
     openAfter?: boolean,
   ) => void;
+  focusBodyRef?: MutableRefObject<(() => void) | null>;
+  onFocusTitle?: () => void;
 }
-
-const NCD_TOOLBAR_STORAGE_KEY = `ncd_${TOOLBAR_STORAGE_KEY}`;
 
 /**
  * Schema-agnostic flat-indent config plugged into Folio's shared drag engine
@@ -89,20 +116,11 @@ const ncdFlatIndentConfig: FlatIndentConfig = {
   maxIndent: 4,
 };
 
-function loadInitialToolbarPrefs(): ToolbarPreferences {
-  try {
-    const raw = localStorage.getItem(NCD_TOOLBAR_STORAGE_KEY);
-    return parseToolbarPreferences(raw);
-  } catch {
-    return parseToolbarPreferences(null);
-  }
-}
-
 /**
  * Connects Note Can Do's note body to Folio's canonical `src/folio-editor/`
  * package via our lossless DocBlock <-> Tiptap bridge, pluggable IndexedDB
  * image store, schema-agnostic flat-indent task dragging, and custom Note Can Do
- * task / Task Hub / wiki-link plugins.
+ * task / Task Hub / inline `#tag` / wiki-link plugins.
  */
 export function FolioNoteBody({
   tab,
@@ -118,24 +136,26 @@ export function FolioNoteBody({
   onResetChecklist,
   onOpenBlockMeta,
   onUpdateTaskHubConfig,
+  onAddTagOption,
   onJumpToTab,
   onJumpToBlock,
   onCreateSubNote,
+  focusBodyRef,
+  onFocusTitle,
 }: FolioNoteBodyProps) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<Editor | null>(null);
+  const cleanupEditorListenersRef = useRef<(() => void) | null>(null);
   const lastCommittedSigRef = useRef<string>(computeBlocksSignature(tab.blocks));
   const prevActiveLineRef = useRef<string>('');
   const [liveStatus, setLiveStatus] = useState('');
   const [imagesHydratedTick, setImagesHydratedTick] = useState(0);
   const [toolbarPrefs, setToolbarPrefs] = useState<ToolbarPreferences>(
-    loadInitialToolbarPrefs,
+    loadFolioToolbarPrefs,
   );
   const [customizeOpen, setCustomizeOpen] = useState(false);
-  const [wikiMenu, setWikiMenu] = useState<{
-    query: string;
-    from: number;
-    to: number;
-  } | null>(null);
+  const [wikiMenu, setWikiMenu] = useState<InlineWikiMenuState | null>(null);
+  const [tagMenu, setTagMenu] = useState<InlineTagMenuState | null>(null);
 
   // Hydrate persisted IndexedDB images once per session and refresh collage views if any loaded
   useEffect(() => {
@@ -152,18 +172,18 @@ export function FolioNoteBody({
 
   // Persist toolbar customization preferences locally
   useEffect(() => {
-    try {
-      localStorage.setItem(NCD_TOOLBAR_STORAGE_KEY, JSON.stringify(toolbarPrefs));
-    } catch {
-      // Ignore storage quota errors
-    }
+    saveFolioToolbarPrefs(toolbarPrefs);
   }, [toolbarPrefs]);
 
   // Refs so Tiptap extensions read latest props without recreating the editor
   const tabsRef = useRef(allTabs);
   tabsRef.current = allTabs;
+  const allTagsRef = useRef(allTags);
+  allTagsRef.current = allTags;
   const tabRef = useRef(tab);
   tabRef.current = tab;
+  const onAddTagOptionRef = useRef(onAddTagOption);
+  onAddTagOptionRef.current = onAddTagOption;
   const onJumpToTabRef = useRef(onJumpToTab);
   onJumpToTabRef.current = onJumpToTab;
   const onJumpToBlockRef = useRef(onJumpToBlock);
@@ -172,6 +192,81 @@ export function FolioNoteBody({
   onCreateSubNoteRef.current = onCreateSubNote;
   const canCreateSubNoteRef = useRef(canCreateSubNote);
   canCreateSubNoteRef.current = canCreateSubNote;
+  const onFocusTitleRef = useRef(onFocusTitle);
+  onFocusTitleRef.current = onFocusTitle;
+
+  // Scroll smoothly to any jumped-to heading or task anchor (from Search, Sidebar Outline, or Task Hub)
+  useEffect(() => {
+    if (!highlightedBlockId) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const root = hostRef.current;
+      if (!root) return;
+      const escaped =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(highlightedBlockId)
+          : highlightedBlockId.replace(/"/g, '\\"');
+      const target = root.querySelector<HTMLElement>(
+        `[data-block-id="${escaped}"]`,
+      );
+      target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [highlightedBlockId, tab.id]);
+
+  const syncInlinePopovers = useCallback((editor: Editor | null) => {
+    if (!editor) {
+      setWikiMenu(null);
+      setTagMenu(null);
+      return;
+    }
+    const { $from, empty } = editor.state.selection;
+    if (!empty || !$from.parent.isTextblock) {
+      setWikiMenu(null);
+      setTagMenu(null);
+      return;
+    }
+
+    const textBeforeCursor = editor.state.doc.textBetween(
+      $from.start(),
+      $from.pos,
+      '\n',
+      '\uFFFC',
+    );
+
+    // 1. Inline `[[...` wiki-link suggestions
+    const wikiQuery = getInlineWikiQuery(textBeforeCursor);
+    if (wikiQuery !== null) {
+      const triggerStart = $from.pos - (textBeforeCursor.length - textBeforeCursor.lastIndexOf('[['));
+      setWikiMenu({
+        query: wikiQuery.query,
+        from: triggerStart,
+        to: $from.pos,
+      });
+    } else {
+      setWikiMenu(null);
+    }
+
+    // 2. Inline `#tag` suggestions inside tasks & headings
+    if (isTaggableProseMirrorNode($from.parent.type.name)) {
+      const tagMatch = getInlineTagQuery(textBeforeCursor);
+      if (tagMatch) {
+        const existingTags =
+          (
+            $from.parent.attrs.blockMeta as BlockMetadata | null | undefined
+          )?.tags ?? [];
+        setTagMenu({
+          query: tagMatch.query,
+          from: $from.pos - tagMatch.match.length,
+          to: $from.pos,
+          existingTags,
+        });
+      } else {
+        setTagMenu(null);
+      }
+    } else {
+      setTagMenu(null);
+    }
+  }, []);
 
   const currentSig = useMemo(
     () => computeBlocksSignature(tab.blocks),
@@ -201,6 +296,18 @@ export function FolioNoteBody({
   const extraExtensions = useMemo(
     () => [
       NcdBlockIdentity,
+      NcdInlineTagPlugin.configure({
+        getAllTags: () => allTagsRef.current,
+        onAddTagOption: (rawTag) => onAddTagOptionRef.current?.(rawTag),
+        onTagAttached: (tag) => {
+          setTagMenu(null);
+          setLiveStatus(`Added tag #${tag}`);
+        },
+        onDismissMenu: () => {
+          setTagMenu(null);
+          setWikiMenu(null);
+        },
+      }),
       NcdTaskNode,
       NcdTaskHubNode,
       NcdWikiLinkPlugin.configure({
@@ -223,34 +330,71 @@ export function FolioNoteBody({
     [],
   );
 
+  useEffect(() => {
+    return () => {
+      cleanupEditorListenersRef.current?.();
+      cleanupEditorListenersRef.current = null;
+    };
+  }, []);
+
+  const handleEditorReady = useCallback(
+    (ed: Editor | null) => {
+      cleanupEditorListenersRef.current?.();
+      cleanupEditorListenersRef.current = null;
+      editorRef.current = ed;
+      if (focusBodyRef) {
+        focusBodyRef.current = ed ? () => ed.commands.focus('start') : null;
+      }
+      if (ed) {
+        const handleSelectionUpdate = () => syncInlinePopovers(ed);
+        const handleBlur = () => {
+          setTagMenu(null);
+          setWikiMenu(null);
+        };
+        const handleKeyDown = (event: KeyboardEvent) => {
+          if (
+            event.key === 'ArrowUp' &&
+            !event.shiftKey &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.altKey &&
+            onFocusTitleRef.current
+          ) {
+            const { empty, from } = ed.state.selection;
+            if (empty && from <= 1) {
+              event.preventDefault();
+              onFocusTitleRef.current();
+            }
+          }
+        };
+        const dom = ed.view.dom;
+        ed.on('selectionUpdate', handleSelectionUpdate);
+        ed.on('blur', handleBlur);
+        dom.addEventListener('keydown', handleKeyDown);
+        cleanupEditorListenersRef.current = () => {
+          ed.off('selectionUpdate', handleSelectionUpdate);
+          ed.off('blur', handleBlur);
+          dom.removeEventListener('keydown', handleKeyDown);
+        };
+      }
+    },
+    [focusBodyRef, syncInlinePopovers],
+  );
+
   const handleJsonChange = useCallback(
     (json: JSONContent) => {
       const nextBlocks = tiptapToDocBlocks(json, tabRef.current.blocks);
       const nextSig = computeBlocksSignature(nextBlocks);
       lastCommittedSigRef.current = nextSig;
 
-      // Detect `[[...` live autocomplete & newly closed `[[New Sub-note]]`
       const editor = editorRef.current;
+      syncInlinePopovers(editor);
+
+      // Auto-create a unique sub-note on closing `]]`
       if (editor) {
         const { $from, empty } = editor.state.selection;
         if (empty && $from.parent.isTextblock) {
           const lineText = $from.parent.textContent;
-          const offset = $from.parentOffset;
-          const textBeforeCursor = lineText.slice(0, offset);
-          const wikiQuery = getInlineWikiQuery(textBeforeCursor);
-          if (wikiQuery !== null) {
-            const triggerStart =
-              $from.start() + textBeforeCursor.lastIndexOf('[[');
-            setWikiMenu({
-              query: wikiQuery.query,
-              from: triggerStart,
-              to: $from.pos,
-            });
-          } else {
-            setWikiMenu(null);
-          }
-
-          // Auto-create a unique sub-note on closing `]]`
           if (canCreateSubNoteRef.current && onCreateSubNoteRef.current) {
             const newlyClosed = detectNewlyClosedWikiTitle(
               prevActiveLineRef.current,
@@ -267,14 +411,12 @@ export function FolioNoteBody({
             }
           }
           prevActiveLineRef.current = lineText;
-        } else {
-          setWikiMenu(null);
         }
       }
 
       onUpdateBlocks(tabRef.current.id, () => nextBlocks);
     },
-    [onUpdateBlocks],
+    [onUpdateBlocks, syncInlinePopovers],
   );
 
   const handleRenameHub = useCallback(
@@ -345,6 +487,16 @@ export function FolioNoteBody({
     return canCreateWikiSubNoteTitle(allTabs, wikiMenu.query, tab.id);
   }, [wikiMenu, canCreateSubNote, allTabs, tab.id]);
 
+  const tagSuggestions = useMemo(() => {
+    if (!tagMenu) return [];
+    return allTags
+      .filter(
+        (t) =>
+          t.includes(tagMenu.query) && !tagMenu.existingTags.includes(t),
+      )
+      .slice(0, 6);
+  }, [tagMenu, allTags]);
+
   const insertWikiChoice = (insertText: string, createTitle?: string) => {
     const ed = editorRef.current;
     if (!ed || !wikiMenu) return;
@@ -358,7 +510,22 @@ export function FolioNoteBody({
     setWikiMenu(null);
   };
 
-  const activePreset = getActiveToolbarPreset(toolbarPrefs);
+  const applyInlineTagChoice = (rawTag: string) => {
+    const ed = editorRef.current;
+    if (!ed || !tagMenu) return;
+    const ok = attachInlineTagInEditor(
+      ed,
+      rawTag,
+      tagMenu.from,
+      tagMenu.to,
+      onAddTagOption,
+    );
+    if (ok) {
+      setLiveStatus(`Added tag #${normalizeTag(rawTag)}`);
+    }
+    setTagMenu(null);
+    ed.commands.focus();
+  };
 
   const toggleToolbarItem = (id: ToolbarItemId) => {
     setToolbarPrefs((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -370,7 +537,7 @@ export function FolioNoteBody({
 
   return (
     <NcdEditorContext.Provider value={contextValue}>
-      <div className="ncd-folio-host">
+      <div ref={hostRef} className="ncd-folio-host">
         <FolioEditor
           embedded
           jsonValue={initialContent}
@@ -384,10 +551,8 @@ export function FolioNoteBody({
           toolbarPrefs={toolbarPrefs}
           onOpenCustomizeToolbar={() => setCustomizeOpen(true)}
           onFeedback={setLiveStatus}
-          onEditorReady={(ed) => {
-            editorRef.current = ed;
-          }}
-          placeholder="Write freely, paste images, type # for headings, [ ] for tasks, or [[ to link notes…"
+          onEditorReady={handleEditorReady}
+          placeholder="Write freely, paste images, type # for headings, [ ] for tasks (#tag + Tab), or [[ to link notes…"
           extraToolbarActions={(ed) =>
             ed ? (
               <div className="flex items-center gap-1">
@@ -429,145 +594,29 @@ export function FolioNoteBody({
               </div>
             ) : null
           }
-          renderOverlay={() =>
-            wikiMenu && (wikiSuggestions.length > 0 || creatableSubNote) ? (
-              <div
-                role="listbox"
-                aria-label="Link or create note"
-                onMouseDown={(e) => e.preventDefault()}
-                className="mt-2 max-w-md rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-1.5 shadow-md"
-              >
-                <div className="px-2 py-1 text-[11px] font-medium text-[#6B7280]">
-                  Link note or create sub-note
-                </div>
-                {wikiSuggestions.map((cand) => (
-                  <button
-                    key={cand.key}
-                    type="button"
-                    onClick={() => insertWikiChoice(cand.insertText)}
-                    className="flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs text-[#111827] hover:bg-[#F3F4F6]"
-                  >
-                    <span className="truncate font-medium">{cand.label}</span>
-                    <span className="text-[11px] text-[#6B7280] shrink-0">
-                      {cand.sublabel}
-                    </span>
-                  </button>
-                ))}
-                {creatableSubNote && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      insertWikiChoice(
-                        `[[${creatableSubNote}]]`,
-                        creatableSubNote,
-                      )
-                    }
-                    className="mt-0.5 flex w-full items-center gap-1.5 rounded border-t border-[#F3F4F6] px-2 py-1.5 text-left text-xs font-medium text-[#1D4ED8] hover:bg-[#EFF6FF]"
-                  >
-                    <Plus className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">
-                      New sub-note “{creatableSubNote}”
-                    </span>
-                  </button>
-                )}
-              </div>
-            ) : null
-          }
+          renderOverlay={({ editor: overlayEditor, containerRef }) => (
+            <FolioInlinePopovers
+              editor={overlayEditor}
+              containerEl={containerRef.current}
+              tagMenu={tagMenu}
+              tagSuggestions={tagSuggestions}
+              onSelectTag={applyInlineTagChoice}
+              wikiMenu={wikiMenu}
+              wikiSuggestions={wikiSuggestions}
+              creatableSubNote={creatableSubNote}
+              onSelectWiki={insertWikiChoice}
+            />
+          )}
         />
 
         {/* Customize Folio Toolbar Modal */}
-        {customizeOpen && (
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="Customize editor toolbar"
-            onClick={() => setCustomizeOpen(false)}
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4"
-          >
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-md rounded-xl border border-[#E5E7EB] bg-[#FFFFFF] p-5 shadow-xl"
-            >
-              <div className="flex items-center justify-between pb-3 border-b border-[#F3F4F6]">
-                <h2 className="text-sm font-semibold text-[#111827]">
-                  Customize Editor Toolbar
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setCustomizeOpen(false)}
-                  aria-label="Close toolbar customization"
-                  className="rounded-md p-1 text-[#6B7280] hover:bg-[#F3F4F6] hover:text-[#111827]"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-
-              <div className="mt-3 flex items-center gap-2">
-                {(['all', 'minimal', 'markdown'] as const).map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => applyPreset(preset)}
-                    className={`rounded-md border px-2.5 py-1 text-xs font-medium capitalize transition-colors ${
-                      activePreset === preset
-                        ? 'border-[#1D4ED8] bg-[#EFF6FF] text-[#1D4ED8]'
-                        : 'border-[#E5E7EB] text-[#4B5563] hover:bg-[#F9FAFB]'
-                    }`}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-
-              <div className="mt-4 max-h-72 space-y-3 overflow-y-auto pr-1">
-                {TOOLBAR_GROUPS.map((group) => {
-                  const items = TOOLBAR_ITEMS.filter(
-                    (it) =>
-                      it.group === group.id &&
-                      it.id !== 'taskList' &&
-                      it.id !== 'markdownToggle',
-                  );
-                  if (items.length === 0) return null;
-                  return (
-                    <div key={group.id}>
-                      <div className="mb-1.5 text-[11px] font-medium uppercase tracking-wide text-[#6B7280]">
-                        {tEditor(group.labelKey)}
-                      </div>
-                      <div className="grid grid-cols-2 gap-1.5">
-                        {items.map((item) => (
-                          <label
-                            key={item.id}
-                            className="flex cursor-pointer items-center gap-2 rounded-md border border-[#F3F4F6] px-2.5 py-1.5 text-xs text-[#374151] hover:bg-[#F9FAFB]"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={Boolean(toolbarPrefs[item.id])}
-                              onChange={() => toggleToolbarItem(item.id)}
-                              className="h-3.5 w-3.5 rounded border-[#D1D5DB] text-[#1D4ED8]"
-                            />
-                            <span className="truncate">
-                              {tEditor(item.labelKey)}
-                            </span>
-                          </label>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="mt-4 flex justify-end border-t border-[#F3F4F6] pt-3">
-                <button
-                  type="button"
-                  onClick={() => setCustomizeOpen(false)}
-                  className="rounded-md bg-[#111827] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1F2937]"
-                >
-                  Done
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        <FolioToolbarCustomizeModal
+          open={customizeOpen}
+          toolbarPrefs={toolbarPrefs}
+          onToggleItem={toggleToolbarItem}
+          onApplyPreset={applyPreset}
+          onClose={() => setCustomizeOpen(false)}
+        />
 
         {/* Polite screen-reader status region (WCAG 2.2 AA) */}
         <div role="status" aria-live="polite" className="sr-only">

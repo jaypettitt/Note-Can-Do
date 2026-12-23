@@ -28,7 +28,13 @@ import {
   getHandleBounds,
   moveDraggableBlock,
 } from '../blockDrag';
+import { sanitizeLinkUrl } from '../sanitize';
+import {
+  buildSurfaceClickTransaction,
+  classifySurfaceClickZone,
+} from '../surfaceClick';
 import type { ToolbarPreferences } from '../toolbarConfig';
+import { LinkPopover } from './LinkPopover';
 import { SelectionBubble } from './SelectionBubble';
 
 export interface EditorOverlayContext {
@@ -78,6 +84,7 @@ export const WysiwygSurface: React.FC<WysiwygSurfaceProps> = ({
   const [dragGhost, setDragGhost] = useState<DragOverlay | null>(null);
   const isDraggingBlockRef = useRef(false);
   const isHoveringHandleRef = useRef(false);
+  const surfacePointerDownRef = useRef<{ x: number; y: number } | null>(null);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const hoveredRef = useRef<HandleVisual | null>(null);
   hoveredRef.current = hovered;
@@ -568,6 +575,90 @@ export const WysiwygSurface: React.FC<WysiwygSurfaceProps> = ({
     },
   ];
 
+  const isOpenSurfaceTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof Node)) return false;
+    const container = containerRef.current;
+    if (!container) return false;
+    if (editor.view.dom.contains(target)) return false;
+    return (
+      target === container || target === editor.view.dom.parentElement
+    );
+  };
+
+  const handleSurfacePointerDown = (
+    e: React.PointerEvent<HTMLDivElement>
+  ) => {
+    if (
+      e.button !== 0 ||
+      isDraggingBlockRef.current ||
+      menuBlockRef.current !== null ||
+      !isOpenSurfaceTarget(e.target)
+    ) {
+      surfacePointerDownRef.current = null;
+      return;
+    }
+    surfacePointerDownRef.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handleSurfaceClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Allow Ctrl+Click / Cmd+Click directly on any rendered link to follow it
+    if ((e.ctrlKey || e.metaKey) && e.target instanceof Element) {
+      const anchor = e.target.closest('a');
+      if (anchor && editor.view.dom.contains(anchor)) {
+        const safeUrl = sanitizeLinkUrl(anchor.getAttribute('href') ?? '');
+        if (safeUrl) {
+          e.preventDefault();
+          const linkEl = document.createElement('a');
+          linkEl.href = safeUrl;
+          linkEl.style.display = 'none';
+          if (/^https?:\/\//i.test(safeUrl)) {
+            linkEl.target = '_blank';
+            linkEl.rel = 'noopener noreferrer nofollow';
+          }
+          document.body.appendChild(linkEl);
+          linkEl.click();
+          linkEl.remove();
+          return;
+        }
+      }
+    }
+
+    const start = surfacePointerDownRef.current;
+    surfacePointerDownRef.current = null;
+    if (!start || isDraggingBlockRef.current || !editor.isEditable) return;
+    if (!isOpenSurfaceTarget(e.target)) return;
+
+    const movedDist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+    if (movedDist > 5) return;
+
+    const proseRect = editor.view.dom.getBoundingClientRect();
+    const zone = classifySurfaceClickZone(e.clientY, proseRect);
+
+    let resolvedPos: number | null = null;
+    let sideBias: 1 | -1 = -1;
+
+    if (zone === 'beside' && proseRect.width > 0) {
+      const clickedLeftOfContent = e.clientX < proseRect.left;
+      const clampedX = clickedLeftOfContent
+        ? proseRect.left + Math.min(4, proseRect.width / 2)
+        : proseRect.right - Math.min(4, proseRect.width / 2);
+      sideBias = clickedLeftOfContent ? 1 : -1;
+      const hit = editor.view.posAtCoords({ left: clampedX, top: e.clientY });
+      if (hit) {
+        resolvedPos = hit.pos;
+      }
+    }
+
+    const tr = buildSurfaceClickTransaction(
+      editor.state,
+      zone,
+      resolvedPos,
+      sideBias
+    );
+    editor.view.dispatch(tr);
+    editor.view.focus();
+  };
+
   const activeHandle = menuBlock ?? hovered;
 
   return (
@@ -575,7 +666,9 @@ export const WysiwygSurface: React.FC<WysiwygSurfaceProps> = ({
       ref={containerRef}
       onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
-      className="relative min-h-[560px] w-full px-5 py-8 sm:px-14 sm:py-10"
+      onPointerDown={handleSurfacePointerDown}
+      onClick={handleSurfaceClick}
+      className="relative min-h-[560px] w-full cursor-text px-5 py-8 sm:px-14 sm:py-10"
     >
       {/* Left-Gutter Full-Height Hover Drag Handle */}
       {activeHandle && (
@@ -639,7 +732,7 @@ export const WysiwygSurface: React.FC<WysiwygSurfaceProps> = ({
             <div
               style={{ top: `${menuOffsetY}px` }}
               onPointerDown={(e) => e.stopPropagation()}
-              className={`absolute ${
+              className={`cursor-default absolute ${
                 menuBlock.block.isRtl ? 'right-7' : 'left-7'
               } z-20 w-52 rounded-xl border border-[#E2E6EE] bg-[#FFFFFF] p-1.5 shadow-[0_14px_32px_-8px_rgba(15,23,42,0.16)] dark:border-[#2A303D] dark:bg-[#191D25] dark:shadow-[0_14px_36px_-8px_rgba(0,0,0,0.6)]`}
             >
@@ -766,6 +859,14 @@ export const WysiwygSurface: React.FC<WysiwygSurfaceProps> = ({
         containerRef={containerRef}
         toolbarPrefs={toolbarPrefs}
         onOpenLinkModal={onOpenLinkModal}
+      />
+
+      {/* Floating Link Popover when Caret Is Inside a Link */}
+      <LinkPopover
+        editor={editor}
+        containerRef={containerRef}
+        onOpenLinkModal={onOpenLinkModal}
+        onFeedback={onBlockFeedback}
       />
 
       {/* Optional Host-Provided Overlays (e.g. slash menus, task popovers) */}

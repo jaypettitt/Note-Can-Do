@@ -12,7 +12,7 @@ export const en = {
     newTab: 'New Note',
     newSubTab: 'Add Sub-note',
     tabSettings: 'Note Colour & Tags',
-    deleteTab: 'Delete Note',
+    deleteTab: 'Move to Trash',
     outlineHeading: 'Outline',
     importExport: 'Export & Import',
     resetSample: 'Load Example Data',

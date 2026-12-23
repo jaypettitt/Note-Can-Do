@@ -29,6 +29,7 @@ export {
   type ImageLightboxProps,
 } from './components/ImageLightbox';
 export { LinkModal, type LinkModalProps } from './components/LinkModal';
+export { LinkPopover, type LinkPopoverProps } from './components/LinkPopover';
 
 export { useDialogFocus } from './hooks/useDialogFocus';
 
@@ -55,6 +56,17 @@ export {
   type FlatIndentConfig,
   type MovableBlockRef,
 } from './blockDrag';
+export {
+  FancyOrderedList,
+  ORDERED_LIST_STYLE_OPTIONS,
+  buildOrderedListHtmlAttributes,
+  getActiveOrderedListAttrs,
+  normalizeOrderedListStyle,
+  parseOrderedListStyleFromElement,
+  type ActiveOrderedListInfo,
+  type OrderedListStyle,
+  type OrderedListStyleOption,
+} from './fancyOrderedList';
 export {
   ImageGallery,
   makeImageId,
@@ -88,6 +100,7 @@ export {
 export {
   looksLikeMarkdown,
   markdownToHtml,
+  parseHtmlWithEditorSchema,
   preprocessEmptyTaskItems,
   prosemirrorToMarkdown,
 } from './markdown';

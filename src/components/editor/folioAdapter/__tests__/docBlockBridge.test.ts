@@ -145,6 +145,108 @@ describe('docBlockBridge (DocBlock[] <-> Tiptap lossless round-trip)', () => {
     expect(result[1].meta).toBeUndefined();
   });
 
+  it('preserves explicit blockMeta on a brand-new task that has no blockId yet', () => {
+    const freshTaggedDoc = {
+      type: 'doc',
+      content: [
+        {
+          type: 'ncdTask',
+          attrs: {
+            blockId: null,
+            indent: 0,
+            checked: false,
+            blockMeta: { tags: ['shed'], links: [] },
+          },
+          content: [{ type: 'text', text: 'Order timber' }],
+        },
+      ],
+    };
+
+    const result = tiptapToDocBlocks(freshTaggedDoc, []);
+    expect(result).toHaveLength(1);
+    expect(result[0].id).toBeTruthy();
+    expect(result[0].meta).toEqual({ tags: ['shed'], links: [] });
+  });
+
+  it('round-trips Folio ordered list styles, custom start numbers, and nested sibling sublists losslessly', () => {
+    const blocks: DocBlock[] = [
+      {
+        id: 'ol_1',
+        type: 'numbered',
+        text: 'Clause one',
+        indent: 0,
+        listStyle: 'legal',
+        listStart: 2,
+      },
+      {
+        id: 'ol_1a',
+        type: 'numbered',
+        text: 'Sub-clause alpha',
+        indent: 1,
+        listStyle: 'paren-lower-alpha',
+      },
+      {
+        id: 'ol_1b',
+        type: 'numbered',
+        text: 'Sub-clause beta',
+        indent: 1,
+        listStyle: 'paren-lower-alpha',
+      },
+      {
+        id: 'ol_1bi',
+        type: 'numbered',
+        text: 'Roman detail',
+        indent: 2,
+        listStyle: 'lower-roman',
+        listStart: 3,
+      },
+      {
+        id: 'ol_2',
+        type: 'numbered',
+        text: 'Clause two',
+        indent: 0,
+        listStyle: 'legal',
+      },
+      {
+        id: 'ol_3',
+        type: 'numbered',
+        text: 'Separate lettered list',
+        indent: 0,
+        listStyle: 'upper-alpha',
+      },
+    ];
+
+    const tiptapDoc = docBlocksToTiptap(blocks);
+    // Two distinct top-level orderedList nodes: legal (starting at 2) and upper-alpha
+    expect(tiptapDoc.content).toHaveLength(2);
+    expect(tiptapDoc.content?.[0]).toMatchObject({
+      type: 'orderedList',
+      attrs: { listStyle: 'legal', start: 2 },
+    });
+    expect(tiptapDoc.content?.[1]).toMatchObject({
+      type: 'orderedList',
+      attrs: { listStyle: 'upper-alpha' },
+    });
+
+    // Both indent-1 siblings live inside the same nested paren-lower-alpha orderedList
+    const firstItemChildren = tiptapDoc.content?.[0]?.content?.[0]?.content ?? [];
+    const nestedParenList = firstItemChildren.find(
+      (c) => c.type === 'orderedList',
+    );
+    expect(nestedParenList?.attrs).toEqual({ listStyle: 'paren-lower-alpha' });
+    expect(nestedParenList?.content).toHaveLength(2);
+
+    const roundTripped = tiptapToDocBlocks(tiptapDoc, blocks);
+    expect(roundTripped).toHaveLength(blocks.length);
+    for (let i = 0; i < blocks.length; i += 1) {
+      expect(roundTripped[i].id).toBe(blocks[i].id);
+      expect(roundTripped[i].text).toBe(blocks[i].text);
+      expect(roundTripped[i].indent).toBe(blocks[i].indent);
+      expect(roundTripped[i].listStyle).toBe(blocks[i].listStyle);
+      expect(roundTripped[i].listStart).toBe(blocks[i].listStart);
+    }
+  });
+
   it('round-trips every single tab in SAMPLE_WORKSPACE without losing blocks, IDs, or metadata', () => {
     for (const tab of SAMPLE_WORKSPACE.tabs) {
       const tiptapDoc = docBlocksToTiptap(tab.blocks);

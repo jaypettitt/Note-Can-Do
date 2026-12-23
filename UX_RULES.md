@@ -12,7 +12,7 @@ Short, concrete interaction and visual rules that govern how Note Can Do looks a
 
 ## 2. Terminology & Copy
 - **Notes, not Tabs:** Always refer to documents as **Notes** and nested children as **Sub-notes** in visible UI copy, labels, tooltips, and notifications.
-- **Plain, concise wording:** Prefer short imperative labels (`Restore note`, `Save checkpoint`, `Archive 3 done`) over vague or jargon-heavy phrasing.
+- **Plain, concise wording:** Prefer short imperative labels (`Restore note`, `Save checkpoint`, `Clear 3 done`, `Move to Trash`) over vague or jargon-heavy phrasing.
 
 ## 3. Visual Restraint & Scannability
 - **Document-first canvas:** Keep the editing canvas crisp white and generous with whitespace; controls stay quiet until hovered or focused.
@@ -23,9 +23,10 @@ Short, concrete interaction and visual rules that govern how Note Can Do looks a
 - **No noisy chrome:** Never add telemetry panels, pulsing status dots, or unsolicited promotional/AI clutter.
 
 ## 4. Predictable Actions, Target Sizing & Reversibility
+- **No dead clicks (click-anywhere canvas):** Clicking something should produce a helpful action unless it is visually obvious that it is static. Clicking any blank space below the last block on a note canvas focuses the end of the note (or appends a fresh empty paragraph after non-text blocks like Task Hubs, image collages, or dividers) rather than forcing users to hunt for a narrow empty line; static labels, counts, and timestamps stay visually quiet with default cursors.
 - **Generous, forgiving sidebar targets (Fitts's Law):** Clicking anywhere on a collapsed sidebar Note row (except `+` and `#`) selects the note and expands its sub-note stack. Clicking an already-expanded Note row selects it *without* collapsing it—only clicking an already-selected expanded Note row (or its chevron arrow directly) collapses the stack. Double-clicking a note row opens the Note Details drawer (with the note title editable and focused) without changing its expanded state.
 - **Subtle hierarchical sidebar indent:** Step nested sub-note blocks (including colored surfaces and active highlights) slightly inward using relative `rem` units (`0.5rem` per level) so parent–child structure reads immediately without wasting sidebar width.
-- **Pinned contextual actions:** Keep active-note actions (`Archive Note`, `Restore Note`, `Delete Note`) pinned in the static sidebar footer rather than inside the scrolling notes list so they remain reachable as the workspace grows.
-- **Never drag-only:** Drag-and-drop is a convenient accelerator, never the only way to move or restore a note or task. Every archived item has a visible one-click **Restore** button.
-- **Remember context:** Archiving a note records its timestamp and original parent path so **Restore** returns it straight to where it lived (falling back to Home only if the original parent no longer exists).
-- **Safe destructive actions:** Deleting a note with content or sub-notes requires confirmation (offering **Move to Archive** as an alternative), and destructive workspace actions push to the **Undo** stack.
+- **Pinned contextual actions:** Keep active-note actions (`Move to Trash` on active notes; `Restore Note` and `Delete permanently` inside Trash; `Empty Trash` on the Trash root) pinned in the static sidebar footer rather than inside the scrolling notes list so they remain reachable as the workspace grows.
+- **Never drag-only:** Drag-and-drop is a convenient accelerator, never the only way to move or restore a note or task. Every trashed note has a visible one-click **Restore** button.
+- **Remember context & non-expiring Trash:** Moving a note to **Trash** records its timestamp and original parent path so **Restore** returns it straight to where it lived (falling back to Home only if the original parent no longer exists). Trash never auto-purges; notes are permanently erased only when explicitly deleted from inside Trash (with confirmation).
+- **Accountable revision history:** Clearing completed tasks (`Clear N done`) saves a labeled checkpoint in that note’s **Version History** before removing them rather than dumping them into a separate note. Hot revisions stay compactly inline on the note, while older revisions spill automatically into local cold archive storage (configurable in Version History, with one-click JSON history export) so records are never silently lost.

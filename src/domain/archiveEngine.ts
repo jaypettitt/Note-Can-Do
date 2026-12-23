@@ -1,19 +1,20 @@
 import type { DocBlock, DocTab } from '../types/doc';
 import { getTabAncestors, getTabSubtreeIds } from './reorderEngine';
 import {
-  createEmptyBlockMeta,
   createId,
   getDescendantTaskIndices,
   getEffectiveTaskChecked,
   getParentTaskIndex,
   todayIsoDate,
 } from './taskHierarchy';
-import { recordTabEditHistory } from './versionHistory';
+import {
+  recordTabEditHistoryWithOverflow,
+  type ColdRevisionSnapshot,
+} from './versionHistory';
 
 export const ARCHIVE_TAB_ID = 'tab_archive';
 export const COMPLETED_TASKS_TAB_ID = 'tab_archive_completed';
 const ARCHIVE_TAB_ORDER = 9000000000000;
-const COMPLETED_TASKS_TAB_ORDER = -9000000000000;
 
 export function isArchiveTab(tab: DocTab): boolean {
   return tab.id === ARCHIVE_TAB_ID;
@@ -87,20 +88,27 @@ export function getTabDeletionSummary(
 }
 
 /**
- * Ensures the workspace contains a root-level Archive note (collapsed by default).
+ * Ensures the workspace contains a root-level Trash container (collapsed by default).
+ * Uses `ARCHIVE_TAB_ID` for seamless backwards compatibility with existing saved workspaces.
  */
 export function ensureArchiveTab(
   tabs: DocTab[],
   referenceIso: string = todayIsoDate(),
 ): DocTab[] {
-  if (tabs.some((t) => t.id === ARCHIVE_TAB_ID)) {
+  const existing = tabs.find((t) => t.id === ARCHIVE_TAB_ID);
+  if (existing) {
+    if (existing.title === 'Archive') {
+      return tabs.map((t) =>
+        t.id === ARCHIVE_TAB_ID ? { ...t, title: 'Trash' } : t,
+      );
+    }
     return tabs;
   }
 
-  const archiveTab: DocTab = {
+  const trashTab: DocTab = {
     id: ARCHIVE_TAB_ID,
     parentId: null,
-    title: 'Archive',
+    title: 'Trash',
     order: ARCHIVE_TAB_ORDER,
     collapsed: true,
     meta: { tags: [], links: [] },
@@ -108,7 +116,7 @@ export function ensureArchiveTab(
       {
         id: createId('blk'),
         type: 'paragraph',
-        text: 'Finished notes and completed tasks live here out of the way. Open any archived note or Completed Tasks to restore items in one click.',
+        text: 'Deleted notes stay here indefinitely so nothing is lost. Restore any note in one click, or delete permanently from here.',
         indent: 0,
       },
     ],
@@ -116,41 +124,7 @@ export function ensureArchiveTab(
     updatedAt: referenceIso,
   };
 
-  return [...tabs, archiveTab];
-}
-
-/**
- * Ensures `Archive -> Completed Tasks` exists for timestamped batches of archived completed tasks.
- */
-export function ensureCompletedTasksTab(
-  tabs: DocTab[],
-  referenceIso: string = todayIsoDate(),
-): DocTab[] {
-  const withArchive = ensureArchiveTab(tabs, referenceIso);
-  if (withArchive.some((t) => t.id === COMPLETED_TASKS_TAB_ID)) {
-    return withArchive;
-  }
-
-  const completedTab: DocTab = {
-    id: COMPLETED_TASKS_TAB_ID,
-    parentId: ARCHIVE_TAB_ID,
-    title: 'Completed Tasks',
-    order: COMPLETED_TASKS_TAB_ORDER,
-    collapsed: false,
-    meta: { tags: [], links: [] },
-    blocks: [
-      {
-        id: createId('blk'),
-        type: 'paragraph',
-        text: 'Archived one-off tasks appear newest first below. Restore an entire batch or hover any individual task to send it back to its original note.',
-        indent: 0,
-      },
-    ],
-    createdAt: referenceIso,
-    updatedAt: referenceIso,
-  };
-
-  return [...withArchive, completedTab];
+  return [...tabs, trashTab];
 }
 
 /**
@@ -339,331 +313,73 @@ export function countArchivableCompletedTasks(
 }
 
 /**
- * Moves all completed non-repeating tasks (and their completed subtasks) from `sourceTabId`
- * into `Archive -> Completed Tasks` (newest at the top) under a dated source heading,
- * and automatically saves a version history checkpoint on the source note first.
+ * Clears all completed non-repeating tasks (and their completed subtasks) from `sourceTabId`
+ * while recording a permanent labeled checkpoint in that note's Version History (with cold
+ * spillover when needed). Open tasks and repeating tasks stay untouched in the note.
  */
-export function archiveCompletedTasksInTab(
+export function clearCompletedTasksInTab(
   tabs: DocTab[],
   sourceTabId: string,
   referenceIso: string = todayIsoDate(),
   nowTimestamp: string = new Date().toISOString(),
-): { tabs: DocTab[]; archivedCount: number } {
+): {
+  tabs: DocTab[];
+  clearedCount: number;
+  overflowed: ColdRevisionSnapshot[];
+} {
   if (isTabInArchive(tabs, sourceTabId)) {
-    return { tabs, archivedCount: 0 };
+    return { tabs, clearedCount: 0, overflowed: [] };
   }
   const sourceTab = tabs.find((t) => t.id === sourceTabId);
   if (!sourceTab) {
-    return { tabs, archivedCount: 0 };
+    return { tabs, clearedCount: 0, overflowed: [] };
   }
 
-  const { rootIndices, allIndexSet } = getArchivableTaskRootIndices(
+  const { allIndexSet } = getArchivableTaskRootIndices(
     sourceTab.blocks,
     referenceIso,
   );
   if (allIndexSet.size === 0) {
-    return { tabs, archivedCount: 0 };
+    return { tabs, clearedCount: 0, overflowed: [] };
   }
 
-  const sourceTitle = sourceTab.title || 'Untitled';
+  let overflowed: ColdRevisionSnapshot[] = [];
+  const nextTabs = tabs.map((tab) => {
+    if (tab.id !== sourceTabId) return tab;
+    const remaining = tab.blocks.filter((_, idx) => !allIndexSet.has(idx));
+    const safeBlocks: DocBlock[] =
+      remaining.length > 0
+        ? remaining
+        : [{ id: createId('blk'), type: 'paragraph', text: '', indent: 0 }];
 
-  // Build moved blocks preserving relative indentation & stamping origin metadata for 1-click restore
-  const movedBlocks: DocBlock[] = [];
-  for (const rootIdx of rootIndices) {
-    const rootBlock = sourceTab.blocks[rootIdx];
-    const baseIndent = rootBlock.indent;
-    const subtreeIndices = [
-      rootIdx,
-      ...getDescendantTaskIndices(sourceTab.blocks, rootIdx),
-    ];
-    for (const idx of subtreeIndices) {
-      const blk = sourceTab.blocks[idx];
-      movedBlocks.push({
-        ...blk,
-        indent: Math.max(0, Math.min(4, blk.indent - baseIndent)),
-        meta: {
-          ...(blk.meta ?? createEmptyBlockMeta()),
-          archivedAt: nowTimestamp,
-          archivedFromTabId: sourceTab.id,
-          archivedFromTabTitle: sourceTitle,
-        },
-      });
-    }
-  }
-
-  const headingLabel = `${sourceTitle} · ${referenceIso}`;
-  const withCompleted = ensureCompletedTasksTab(tabs, referenceIso);
-
-  const nextTabs = withCompleted.map((tab) => {
-    if (tab.id === sourceTabId) {
-      const remaining = tab.blocks.filter((_, idx) => !allIndexSet.has(idx));
-      const safeBlocks: DocBlock[] =
-        remaining.length > 0
-          ? remaining
-          : [{ id: createId('blk'), type: 'paragraph', text: '', indent: 0 }];
-
-      const nextHistory = recordTabEditHistory(tab, tab.title, safeBlocks, {
+    const recorded = recordTabEditHistoryWithOverflow(
+      tab,
+      tab.title,
+      safeBlocks,
+      {
         forceCheckpoint: true,
-        label: `Before archiving ${allIndexSet.size} completed ${allIndexSet.size === 1 ? 'task' : 'tasks'}`,
+        manual: true,
+        label: `Before clearing ${allIndexSet.size} completed ${allIndexSet.size === 1 ? 'task' : 'tasks'}`,
         nowIso: nowTimestamp,
-      });
-
-      return {
-        ...tab,
-        blocks: safeBlocks,
-        meta: {
-          ...tab.meta,
-          history: nextHistory,
-        },
-        updatedAt: referenceIso,
-      };
-    }
-
-    if (tab.id === COMPLETED_TASKS_TAB_ID) {
-      const existingHeadingIdx = tab.blocks.findIndex(
-        (b) => b.type === 'heading2' && b.text === headingLabel,
-      );
-
-      if (existingHeadingIdx !== -1) {
-        // Insert newest archived tasks right beneath today's heading for this source note
-        return {
-          ...tab,
-          blocks: [
-            ...tab.blocks.slice(0, existingHeadingIdx + 1),
-            ...movedBlocks,
-            ...tab.blocks.slice(existingHeadingIdx + 1),
-          ],
-          updatedAt: referenceIso,
-        };
-      }
-
-      const sectionHeading: DocBlock = {
-        id: createId('blk'),
-        type: 'heading2',
-        text: headingLabel,
-        indent: 0,
-        meta: {
-          ...createEmptyBlockMeta(),
-          archivedAt: nowTimestamp,
-          archivedFromTabId: sourceTab.id,
-          archivedFromTabTitle: sourceTitle,
-        },
-      };
-
-      // Insert newest batch right at the top (after any leading intro paragraph)
-      const insertAt =
-        tab.blocks.length > 0 && tab.blocks[0].type === 'paragraph' ? 1 : 0;
-
-      return {
-        ...tab,
-        blocks: [
-          ...tab.blocks.slice(0, insertAt),
-          sectionHeading,
-          ...movedBlocks,
-          ...tab.blocks.slice(insertAt),
-        ],
-        updatedAt: referenceIso,
-      };
-    }
-
-    return tab;
-  });
-
-  return {
-    tabs: nextTabs,
-    archivedCount: allIndexSet.size,
-  };
-}
-
-function stripArchiveMetaFromBlock(block: DocBlock): DocBlock {
-  if (!block.meta) return block;
-  const nextMeta = { ...block.meta };
-  delete nextMeta.archivedAt;
-  delete nextMeta.archivedFromTabId;
-  delete nextMeta.archivedFromTabTitle;
-  return { ...block, meta: nextMeta };
-}
-
-function resolveRestoreDestinationTabId(
-  tabs: DocTab[],
-  originTabId?: string,
-): string | null {
-  const archivedIds = getArchivedTabIds(tabs);
-  if (
-    originTabId &&
-    !archivedIds.has(originTabId) &&
-    tabs.some((t) => t.id === originTabId)
-  ) {
-    return originTabId;
-  }
-  const rootDoc = tabs.find((t) => t.isRootDoc);
-  if (rootDoc) return rootDoc.id;
-  const firstActive = tabs.find((t) => !archivedIds.has(t.id));
-  return firstActive?.id ?? null;
-}
-
-function pruneEmptyArchiveSectionHeadings(blocks: DocBlock[]): DocBlock[] {
-  const result: DocBlock[] = [];
-  for (let i = 0; i < blocks.length; i += 1) {
-    const blk = blocks[i];
-    if (blk.type === 'heading2' && blk.meta?.archivedFromTabId) {
-      const next = blocks[i + 1];
-      if (!next || next.type === 'heading1' || next.type === 'heading2') {
-        continue;
-      }
-    }
-    result.push(blk);
-  }
-  return result.length > 0
-    ? result
-    : [{ id: createId('blk'), type: 'paragraph', text: '', indent: 0 }];
-}
-
-/**
- * Restores a single archived task (and any nested subtasks) from `Completed Tasks`
- * or `Archive` straight back to its original note (falling back to Home if deleted).
- */
-export function restoreArchivedTaskBlock(
-  tabs: DocTab[],
-  sourceArchiveTabId: string,
-  blockId: string,
-  referenceIso: string = todayIsoDate(),
-): { tabs: DocTab[]; restoredCount: number; destinationTitle: string } {
-  const archiveTab = tabs.find((t) => t.id === sourceArchiveTabId);
-  if (!archiveTab) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-  const blkIndex = archiveTab.blocks.findIndex((b) => b.id === blockId);
-  if (blkIndex === -1) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-
-  const targetBlock = archiveTab.blocks[blkIndex];
-  const destTabId = resolveRestoreDestinationTabId(
-    tabs,
-    targetBlock.meta?.archivedFromTabId,
-  );
-  if (!destTabId) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-
-  const descendants =
-    targetBlock.type === 'task'
-      ? getDescendantTaskIndices(archiveTab.blocks, blkIndex)
-      : [];
-  const movingSet = new Set<number>([blkIndex, ...descendants]);
-  const baseIndent = targetBlock.indent;
-
-  const restoredBlocks: DocBlock[] = archiveTab.blocks
-    .filter((_, idx) => movingSet.has(idx))
-    .map((blk) =>
-      stripArchiveMetaFromBlock({
-        ...blk,
-        indent: Math.max(0, Math.min(4, blk.indent - baseIndent)),
-      }),
+      },
     );
+    overflowed = recorded.overflowed;
 
-  const destTab = tabs.find((t) => t.id === destTabId);
-  const destinationTitle = destTab?.title || 'Home';
-
-  const nextTabs = tabs.map((tab) => {
-    if (tab.id === sourceArchiveTabId) {
-      const remaining = tab.blocks.filter((_, idx) => !movingSet.has(idx));
-      return {
-        ...tab,
-        blocks: pruneEmptyArchiveSectionHeadings(remaining),
-        updatedAt: referenceIso,
-      };
-    }
-    if (tab.id === destTabId) {
-      return {
-        ...tab,
-        blocks: [...tab.blocks, ...restoredBlocks],
-        updatedAt: referenceIso,
-      };
-    }
-    return tab;
+    return {
+      ...tab,
+      blocks: safeBlocks,
+      meta: {
+        ...tab.meta,
+        history: recorded.history,
+      },
+      updatedAt: referenceIso,
+    };
   });
 
   return {
     tabs: nextTabs,
-    restoredCount: restoredBlocks.length,
-    destinationTitle,
-  };
-}
-
-/**
- * Restores an entire dated archived task section (heading + all tasks beneath it)
- * from `Completed Tasks` back to its original note (falling back to Home if deleted).
- */
-export function restoreArchivedSection(
-  tabs: DocTab[],
-  sourceArchiveTabId: string,
-  headingBlockId: string,
-  referenceIso: string = todayIsoDate(),
-): { tabs: DocTab[]; restoredCount: number; destinationTitle: string } {
-  const archiveTab = tabs.find((t) => t.id === sourceArchiveTabId);
-  if (!archiveTab) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-  const headingIdx = archiveTab.blocks.findIndex(
-    (b) => b.id === headingBlockId,
-  );
-  if (headingIdx === -1) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-
-  const heading = archiveTab.blocks[headingIdx];
-  const sectionIndices = new Set<number>([headingIdx]);
-  const taskBlocks: DocBlock[] = [];
-
-  for (let i = headingIdx + 1; i < archiveTab.blocks.length; i += 1) {
-    const blk = archiveTab.blocks[i];
-    if (blk.type === 'heading1' || blk.type === 'heading2') break;
-    sectionIndices.add(i);
-    if (blk.type === 'task') {
-      taskBlocks.push(stripArchiveMetaFromBlock(blk));
-    }
-  }
-
-  if (taskBlocks.length === 0) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-
-  const originTabId =
-    heading.meta?.archivedFromTabId ??
-    archiveTab.blocks[headingIdx + 1]?.meta?.archivedFromTabId;
-  const destTabId = resolveRestoreDestinationTabId(tabs, originTabId);
-  if (!destTabId) {
-    return { tabs, restoredCount: 0, destinationTitle: '' };
-  }
-
-  const destTab = tabs.find((t) => t.id === destTabId);
-  const destinationTitle = destTab?.title || 'Home';
-
-  const nextTabs = tabs.map((tab) => {
-    if (tab.id === sourceArchiveTabId) {
-      const remaining = tab.blocks.filter((_, idx) => !sectionIndices.has(idx));
-      return {
-        ...tab,
-        blocks: pruneEmptyArchiveSectionHeadings(remaining),
-        updatedAt: referenceIso,
-      };
-    }
-    if (tab.id === destTabId) {
-      return {
-        ...tab,
-        blocks: [...tab.blocks, ...taskBlocks],
-        updatedAt: referenceIso,
-      };
-    }
-    return tab;
-  });
-
-  return {
-    tabs: nextTabs,
-    restoredCount: taskBlocks.length,
-    destinationTitle,
+    clearedCount: allIndexSet.size,
+    overflowed,
   };
 }
 

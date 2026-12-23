@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Archive,
   CheckSquare,
   FileText,
   Hash,
   Heading,
   Search,
   Square,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -195,7 +195,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
               onChange={(e) => setIncludeArchive(e.target.checked)}
               className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
             />
-            <span>Include Archive</span>
+            <span>Include Trash</span>
           </label>
 
           <div className="flex items-center gap-2 text-[11px] text-slate-500 tabular-nums">
@@ -205,8 +205,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                 onClick={() => setIncludeArchive(true)}
                 className="inline-flex items-center gap-1 text-slate-600 underline decoration-slate-300 underline-offset-2 hover:text-slate-900 whitespace-nowrap"
               >
-                <Archive className="h-3 w-3" />
-                +{archivedMatchCount} in Archive
+                <Trash2 className="h-3 w-3" />
+                +{archivedMatchCount} in Trash
               </button>
             )}
             {query.trim() && (
@@ -237,7 +237,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                   className="mt-2 text-xs font-medium text-slate-700 underline decoration-slate-300 underline-offset-2 hover:text-slate-950"
                 >
                   Show {archivedMatchCount} match
-                  {archivedMatchCount === 1 ? '' : 'es'} in Archive
+                  {archivedMatchCount === 1 ? '' : 'es'} in Trash
                 </button>
               ) : (
                 <p className="mt-1 text-xs text-slate-400">
@@ -289,7 +289,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                           {item.isArchived && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span className="text-slate-500">Archived</span>
+                              <span className="text-slate-500">In Trash</span>
                             </>
                           )}
                           {item.matchedTags.length > 0 && (

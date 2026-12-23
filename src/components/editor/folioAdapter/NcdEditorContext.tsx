@@ -12,7 +12,11 @@ export interface NcdEditorContextValue {
   allCollatedTasks: CollatedTask[];
   collatedByBlockId: Map<string, CollatedTask>;
   highlightedBlockId: string | null;
-  onToggleTask: (tabId: string, blockId: string) => void;
+  onToggleTask: (
+    tabId: string,
+    blockId: string,
+    source?: 'inline' | 'hub',
+  ) => void;
   onTogglePinTask: (tabId: string, blockId: string) => void;
   onResetChecklist: (tabId: string, parentBlockId: string) => void;
   onOpenBlockMeta: (tabId: string, blockId: string) => void;

@@ -1,8 +1,14 @@
-import { Extension } from '@tiptap/core';
+import { Extension, type Editor } from '@tiptap/core';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import { resolveInternalLink } from '../../../domain/inlineLinks';
-import type { DocTab } from '../../../types/doc';
+import {
+  createEmptyBlockMeta,
+  createId,
+  normalizeTag,
+} from '../../../domain/taskEngine';
+import type { BlockMetadata, DocTab } from '../../../types/doc';
+import { getInlineTagQuery } from '../editorMarkdown';
 
 /**
  * Preserves Note Can Do's `blockId` and `blockMeta` attributes on standard
@@ -160,5 +166,157 @@ export const NcdWikiLinkPlugin = Extension.create<NcdWikiLinkPluginOptions>({
         },
       }),
     ];
+  },
+});
+
+export function isTaggableProseMirrorNode(typeName: string): boolean {
+  return typeName === 'ncdTask' || typeName === 'heading';
+}
+
+/**
+ * Atomically strips the typed `#query` token from the active task or heading
+ * and attaches the normalized tag directly onto that node's `blockMeta.tags`.
+ */
+export function attachInlineTagInEditor(
+  editor: Editor,
+  rawTag: string,
+  rangeFrom: number,
+  rangeTo: number,
+  onAddTagOption?: (rawTag: string) => void,
+): boolean {
+  const tag = normalizeTag(rawTag);
+  if (!tag) return false;
+
+  const ok = editor.commands.command(({ state, tr, dispatch }) => {
+    if (
+      rangeFrom < 0 ||
+      rangeTo > state.doc.content.size ||
+      rangeFrom >= rangeTo
+    ) {
+      return false;
+    }
+
+    const $from = state.doc.resolve(rangeFrom);
+    const parent = $from.parent;
+    if (!isTaggableProseMirrorNode(parent.type.name)) return false;
+
+    const blockPos = $from.before();
+    const prevMeta = (parent.attrs.blockMeta as BlockMetadata | null) ?? null;
+    const baseMeta = prevMeta ?? createEmptyBlockMeta();
+    const nextTags = baseMeta.tags.includes(tag)
+      ? baseMeta.tags
+      : [...baseMeta.tags, tag];
+    const nextMeta: BlockMetadata = {
+      ...baseMeta,
+      tags: nextTags,
+    };
+    const nextBlockId =
+      typeof parent.attrs.blockId === 'string' && parent.attrs.blockId.trim()
+        ? parent.attrs.blockId
+        : createId('blk');
+
+    // Remove a single leading space before `#tag` if at end-of-block or followed by another space
+    let deleteFrom = rangeFrom;
+    const parentStart = $from.start();
+    const parentEnd = $from.end();
+    if (rangeFrom > parentStart) {
+      const charBefore = state.doc.textBetween(rangeFrom - 1, rangeFrom);
+      const charAfter =
+        rangeTo < parentEnd ? state.doc.textBetween(rangeTo, rangeTo + 1) : '';
+      if (charBefore === ' ' && (charAfter === '' || charAfter === ' ')) {
+        deleteFrom = rangeFrom - 1;
+      }
+    }
+
+    tr.setNodeMarkup(blockPos, undefined, {
+      ...parent.attrs,
+      blockId: nextBlockId,
+      blockMeta: nextMeta,
+    });
+    tr.delete(deleteFrom, rangeTo);
+    tr.scrollIntoView();
+    dispatch?.(tr);
+    return true;
+  });
+
+  if (ok) {
+    onAddTagOption?.(tag);
+  }
+  return ok;
+}
+
+export interface NcdInlineTagPluginOptions {
+  getAllTags: () => string[];
+  onAddTagOption?: (rawTag: string) => void;
+  onTagAttached?: (tag: string) => void;
+  onDismissMenu?: () => void;
+}
+
+/**
+ * Enables `#tag` + `Tab` inline tagging inside Note Can Do tasks (`ncdTask`)
+ * and headings (`heading`) while running at higher priority than task indent
+ * so `Tab` attaches the tag whenever an inline `#query` is active and falls
+ * through to normal indentation otherwise.
+ */
+export const NcdInlineTagPlugin = Extension.create<NcdInlineTagPluginOptions>({
+  name: 'ncdInlineTagPlugin',
+  priority: 1200,
+
+  addOptions() {
+    return {
+      getAllTags: () => [],
+      onAddTagOption: undefined,
+      onTagAttached: undefined,
+      onDismissMenu: undefined,
+    };
+  },
+
+  addKeyboardShortcuts() {
+    return {
+      Tab: () => {
+        const { editor } = this;
+        const { $from, empty } = editor.state.selection;
+        if (!empty || !isTaggableProseMirrorNode($from.parent.type.name)) {
+          return false;
+        }
+        const textBeforeCursor = editor.state.doc.textBetween(
+          $from.start(),
+          $from.pos,
+          '\n',
+          '\uFFFC',
+        );
+        const match = getInlineTagQuery(textBeforeCursor);
+        if (!match) return false;
+
+        const existingTags =
+          (
+            $from.parent.attrs.blockMeta as BlockMetadata | null | undefined
+          )?.tags ?? [];
+        const suggestions = this.options
+          .getAllTags()
+          .filter(
+            (t) => t.includes(match.query) && !existingTags.includes(t),
+          );
+        const picked = suggestions[0] ?? match.query;
+        const rangeTo = $from.pos;
+        const rangeFrom = rangeTo - match.match.length;
+
+        const ok = attachInlineTagInEditor(
+          editor,
+          picked,
+          rangeFrom,
+          rangeTo,
+          this.options.onAddTagOption,
+        );
+        if (ok) {
+          this.options.onTagAttached?.(normalizeTag(picked));
+        }
+        return ok;
+      },
+      Escape: () => {
+        this.options.onDismissMenu?.();
+        return false;
+      },
+    };
   },
 });

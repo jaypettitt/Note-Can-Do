@@ -3,8 +3,8 @@ import { BLANK_WORKSPACE, SAMPLE_WORKSPACE } from '../data/sampleWorkspace';
 import { importMarkdownAsTab } from '../domain/portability';
 import { pickNewTabColor } from '../domain/tabColors';
 import {
-  archiveCompletedTasksInTab,
   archiveTabInWorkspace,
+  clearCompletedTasksInTab,
   collateAllTasks,
   collectAllWorkspaceTags,
   createDefaultTaskHubConfig,
@@ -14,20 +14,23 @@ import {
   getTabSubtreeIds,
   moveTaskBlockBetweenTabs,
   normalizeTag,
-  recordTabEditHistory,
+  recordTabEditHistoryWithOverflow,
   renameTagInWorkspace,
-  reorderDocBlocks,
   reorderTabTree,
   resetChecklistSubtree,
-  restoreArchivedSection,
-  restoreArchivedTaskBlock,
   restoreTabFromArchive,
-  restoreTabToVersion,
-  saveManualCheckpointOnTab,
+  restoreTabToSnapshot,
+  saveManualCheckpointWithOverflow,
   todayIsoDate,
   toggleTaskWithCascade,
+  type ColdRevisionSnapshot,
   type DropPosition,
 } from '../domain/taskEngine';
+import {
+  deleteColdRevisionsForTab,
+  getHistoryRetentionMode,
+  saveColdRevisions,
+} from '../storage/coldHistoryStore';
 import {
   defaultStorageAdapter,
   type StorageAdapter,
@@ -43,6 +46,12 @@ import type {
 
 const MAX_UNDO_SNAPSHOTS = 25;
 
+function persistOverflowedRevisions(overflowed: ColdRevisionSnapshot[]) {
+  if (overflowed.length === 0) return;
+  if (getHistoryRetentionMode() !== 'keep-all') return;
+  void saveColdRevisions(overflowed);
+}
+
 function applyNoteEdit(
   tab: DocTab,
   nextTitle: string,
@@ -50,12 +59,13 @@ function applyNoteEdit(
   nowDate: string,
   historyOptions?: { forceCheckpoint?: boolean; label?: string },
 ): DocTab {
-  const nextHistory = recordTabEditHistory(
+  const { history: nextHistory, overflowed } = recordTabEditHistoryWithOverflow(
     tab,
     nextTitle,
     nextBlocks,
     historyOptions,
   );
+  persistOverflowedRevisions(overflowed);
   return {
     ...tab,
     title: nextTitle,
@@ -239,16 +249,23 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
 
   const deleteTab = useCallback(
     (tabId: string) => {
-      applyUndoableUpdate((prev) => {
+      let removedIds: string[] = [];
+      const didDelete = applyUndoableUpdate((prev) => {
         const target = prev.tabs.find((t) => t.id === tabId);
         if (!target || target.isRootDoc) return prev;
         const subtree = getTabSubtreeIds(prev.tabs, tabId);
+        removedIds = Array.from(subtree);
         const remaining = prev.tabs.filter((t) => !subtree.has(t.id));
         return {
           ...prev,
           tabs: remaining.length > 0 ? remaining : BLANK_WORKSPACE.tabs,
         };
       });
+      if (didDelete) {
+        for (const id of removedIds) {
+          void deleteColdRevisionsForTab(id);
+        }
+      }
     },
     [applyUndoableUpdate],
   );
@@ -273,68 +290,17 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
     [applyUndoableUpdate],
   );
 
-  const archiveCompletedTasks = useCallback(
+  const clearCompletedTasks = useCallback(
     (tabId: string): number => {
       const prev = dataRef.current;
-      const result = archiveCompletedTasksInTab(prev.tabs, tabId);
-      if (result.archivedCount === 0) return 0;
+      const result = clearCompletedTasksInTab(prev.tabs, tabId);
+      if (result.clearedCount === 0) return 0;
+      persistOverflowedRevisions(result.overflowed);
       pushUndoSnapshot(prev);
       const next: WorkspaceData = { ...prev, tabs: result.tabs };
       dataRef.current = next;
       setData(next);
-      return result.archivedCount;
-    },
-    [pushUndoSnapshot],
-  );
-
-  const restoreArchivedTask = useCallback(
-    (
-      sourceArchiveTabId: string,
-      blockId: string,
-    ): { restoredCount: number; destinationTitle: string } => {
-      const prev = dataRef.current;
-      const result = restoreArchivedTaskBlock(
-        prev.tabs,
-        sourceArchiveTabId,
-        blockId,
-      );
-      if (result.restoredCount === 0) {
-        return { restoredCount: 0, destinationTitle: '' };
-      }
-      pushUndoSnapshot(prev);
-      const next: WorkspaceData = { ...prev, tabs: result.tabs };
-      dataRef.current = next;
-      setData(next);
-      return {
-        restoredCount: result.restoredCount,
-        destinationTitle: result.destinationTitle,
-      };
-    },
-    [pushUndoSnapshot],
-  );
-
-  const restoreArchivedTaskSection = useCallback(
-    (
-      sourceArchiveTabId: string,
-      headingBlockId: string,
-    ): { restoredCount: number; destinationTitle: string } => {
-      const prev = dataRef.current;
-      const result = restoreArchivedSection(
-        prev.tabs,
-        sourceArchiveTabId,
-        headingBlockId,
-      );
-      if (result.restoredCount === 0) {
-        return { restoredCount: 0, destinationTitle: '' };
-      }
-      pushUndoSnapshot(prev);
-      const next: WorkspaceData = { ...prev, tabs: result.tabs };
-      dataRef.current = next;
-      setData(next);
-      return {
-        restoredCount: result.restoredCount,
-        destinationTitle: result.destinationTitle,
-      };
+      return result.clearedCount;
     },
     [pushUndoSnapshot],
   );
@@ -342,20 +308,33 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
   const saveNoteCheckpoint = useCallback((tabId: string, label?: string) => {
     setData((prev) => ({
       ...prev,
-      tabs: prev.tabs.map((tab) =>
-        tab.id === tabId ? saveManualCheckpointOnTab(tab, label) : tab,
-      ),
+      tabs: prev.tabs.map((tab) => {
+        if (tab.id !== tabId) return tab;
+        const { tab: updated, overflowed } = saveManualCheckpointWithOverflow(
+          tab,
+          label,
+        );
+        persistOverflowedRevisions(overflowed);
+        return updated;
+      }),
     }));
   }, []);
 
-  const restoreNoteVersion = useCallback(
-    (tabId: string, versionId: string): boolean =>
+  const restoreNoteSnapshot = useCallback(
+    (
+      tabId: string,
+      snapshot: { title: string; blocks: DocBlock[]; timestamp: string },
+    ): boolean =>
       applyUndoableUpdate((prev) => {
         let changed = false;
         const nextTabs = prev.tabs.map((tab) => {
           if (tab.id !== tabId) return tab;
-          const restored = restoreTabToVersion(tab, versionId);
-          if (restored !== tab) changed = true;
+          const { tab: restored, overflowed } = restoreTabToSnapshot(
+            tab,
+            snapshot,
+          );
+          persistOverflowedRevisions(overflowed);
+          changed = true;
           return restored;
         });
         if (!changed) return prev;
@@ -380,32 +359,6 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
     [applyUndoableUpdate],
   );
 
-  const reorderBlocks = useCallback(
-    (
-      tabId: string,
-      draggedBlockId: string,
-      targetBlockId: string,
-      position: DropPosition,
-    ) => {
-      const now = todayIsoDate();
-      setData((prev) => ({
-        ...prev,
-        tabs: prev.tabs.map((tab) => {
-          if (tab.id !== tabId) return tab;
-          const nextBlocks = reorderDocBlocks(
-            tab.blocks,
-            draggedBlockId,
-            targetBlockId,
-            position,
-            now,
-          );
-          return applyNoteEdit(tab, tab.title, nextBlocks, now);
-        }),
-      }));
-    },
-    [],
-  );
-
   const updateTabBlocks = useCallback(
     (tabId: string, updater: (blocks: DocBlock[]) => DocBlock[]) => {
       const now = todayIsoDate();
@@ -415,43 +368,6 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
           if (tab.id !== tabId) return tab;
           const nextBlocks = updater(tab.blocks);
           return applyNoteEdit(tab, tab.title, nextBlocks, now);
-        }),
-      }));
-    },
-    [],
-  );
-
-  const insertTaskHubBlock = useCallback(
-    (tabId: string, afterBlockId?: string | null) => {
-      const now = todayIsoDate();
-      setData((prev) => ({
-        ...prev,
-        tabs: prev.tabs.map((tab) => {
-          if (tab.id !== tabId) return tab;
-          const hubBlock: DocBlock = {
-            id: createId('blk_hub'),
-            type: 'task-hub',
-            text: tab.title ? `${tab.title} — Next Steps` : 'Task Hub',
-            indent: 0,
-            hubConfig: createDefaultTaskHubConfig({
-              scope: tab.isRootDoc ? 'children' : 'branch',
-              includeBridged: !tab.isRootDoc,
-            }),
-          };
-
-          if (afterBlockId) {
-            const idx = tab.blocks.findIndex((b) => b.id === afterBlockId);
-            if (idx >= 0) {
-              const nextBlocks = [
-                ...tab.blocks.slice(0, idx + 1),
-                hubBlock,
-                ...tab.blocks.slice(idx + 1),
-              ];
-              return applyNoteEdit(tab, tab.title, nextBlocks, now);
-            }
-          }
-
-          return applyNoteEdit(tab, tab.title, [...tab.blocks, hubBlock], now);
         }),
       }));
     },
@@ -483,17 +399,54 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
     [],
   );
 
-  const toggleTask = useCallback((tabId: string, blockId: string) => {
-    const now = todayIsoDate();
-    setData((prev) => ({
-      ...prev,
-      tabs: prev.tabs.map((tab) => {
-        if (tab.id !== tabId) return tab;
-        const nextBlocks = toggleTaskWithCascade(tab.blocks, blockId, now);
-        return applyNoteEdit(tab, tab.title, nextBlocks, now);
-      }),
-    }));
-  }, []);
+  const toggleTask = useCallback(
+    (
+      tabId: string,
+      blockId: string,
+    ): {
+      nowChecked: boolean;
+      taskText: string;
+      isRepeating: boolean;
+    } | null => {
+      const now = todayIsoDate();
+      const targetTab = dataRef.current.tabs.find((t) => t.id === tabId);
+      const targetBlock = targetTab?.blocks.find((b) => b.id === blockId);
+      if (!targetTab || !targetBlock) return null;
+
+      let result: {
+        nowChecked: boolean;
+        taskText: string;
+        isRepeating: boolean;
+      } | null = null;
+
+      applyUndoableUpdate((prev) => ({
+        ...prev,
+        tabs: prev.tabs.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          const nextBlocks = toggleTaskWithCascade(tab.blocks, blockId, now);
+          const updated = nextBlocks.find((b) => b.id === blockId);
+          if (updated) {
+            const isRepeating = Boolean(updated.meta?.repeat);
+            const nowChecked = isRepeating
+              ? Boolean(
+                  updated.meta?.nextEligibleDate &&
+                    updated.meta.nextEligibleDate > now,
+                )
+              : Boolean(updated.checked);
+            result = {
+              nowChecked,
+              taskText: updated.text.trim(),
+              isRepeating,
+            };
+          }
+          return applyNoteEdit(tab, tab.title, nextBlocks, now);
+        }),
+      }));
+
+      return result;
+    },
+    [applyUndoableUpdate],
+  );
 
   const resetChecklist = useCallback((tabId: string, parentBlockId: string) => {
     const now = todayIsoDate();
@@ -644,15 +597,11 @@ export function useDocWorkspace(adapter: StorageAdapter = defaultStorageAdapter)
     deleteTab,
     archiveTab,
     restoreArchivedTab,
-    archiveCompletedTasks,
-    restoreArchivedTask,
-    restoreArchivedTaskSection,
+    clearCompletedTasks,
     saveNoteCheckpoint,
-    restoreNoteVersion,
+    restoreNoteSnapshot,
     reorderTabs,
     updateTabBlocks,
-    reorderBlocks,
-    insertTaskHubBlock,
     updateTaskHubConfig,
     toggleTask,
     resetChecklist,

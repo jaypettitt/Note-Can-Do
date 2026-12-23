@@ -1,7 +1,5 @@
 import { useEffect, useRef } from 'react';
 import {
-  Archive,
-  ArchiveRestore,
   ArrowDownUp,
   ChevronDown,
   ChevronRight,
@@ -24,19 +22,18 @@ import {
   isTabInArchive,
 } from '../../domain/taskEngine';
 import { en } from '../../i18n/en';
-import type { SidebarVariantProps } from './types';
+import type { DocSidebarProps } from './types';
 import { useSidebarDragDrop } from './useSidebarDragDrop';
 
 /**
- * Sidebar Variant: Current
- * Latest iteration featuring:
+ * Primary Note Can Do sidebar:
  * - Click anywhere on a collapsed note row to select & expand; click an already-selected
  *   expanded row (or the chevron directly) to collapse, with a 220ms double-click guard.
  * - Double-click a note row to open the Note Details drawer (editable title, colour, tags, links).
  * - Subtle typography-relative 0.5rem stepped left edge for nested colored note blocks.
- * - Pinned active-note Archive/Restore & Delete bar above the static bottom utilities.
+ * - Pinned active-note Move to Trash / Restore & Delete permanently bar above the static bottom utilities.
  */
-export function SidebarCurrent({
+export function Sidebar({
   tabs,
   collatedTasks,
   activeTabId,
@@ -57,8 +54,7 @@ export function SidebarCurrent({
   onOpenPortability,
   onResetSample,
   onClearWorkspace,
-  variantSwitcher,
-}: SidebarVariantProps) {
+}: DocSidebarProps) {
   const {
     draggingTabId,
     dropIndicator,
@@ -278,7 +274,7 @@ export function SidebarCurrent({
                     {isRoot ? (
                       <Home className="h-3.5 w-3.5 text-[#4B5563]" />
                     ) : isArchive ? (
-                      <Archive className="h-3.5 w-3.5 text-[#6B7280]" />
+                      <Trash2 className="h-3.5 w-3.5 text-[#6B7280]" />
                     ) : isCompletedTasks ? (
                       <ListChecks className="h-3.5 w-3.5 text-[#6B7280]" />
                     ) : (
@@ -293,13 +289,13 @@ export function SidebarCurrent({
                     isArchive
                       ? hasSubTabs
                         ? tab.collapsed
-                          ? 'Click to expand archived notes'
+                          ? 'Click to expand deleted notes (never auto-purged)'
                           : isActive
-                            ? 'Click to collapse archived notes'
-                            : 'Archived notes and completed tasks'
-                        : 'Archived notes and completed tasks'
+                            ? 'Click to collapse deleted notes'
+                            : 'Deleted notes (never auto-purged)'
+                        : 'Deleted notes (never auto-purged)'
                       : isCompletedTasks
-                        ? 'Archived one-off completed tasks'
+                        ? 'Legacy archived completed tasks'
                         : hasSubTabs
                           ? tab.collapsed
                             ? 'Click to expand · Double-click for details'
@@ -316,10 +312,12 @@ export function SidebarCurrent({
                     <Home className="h-3.5 w-3.5 shrink-0 text-[#6B7280]" />
                   )}
                   {isArchive && hasSubTabs && (
-                    <Archive className="h-3.5 w-3.5 shrink-0 text-[#6B7280]" />
+                    <Trash2 className="h-3.5 w-3.5 shrink-0 text-[#6B7280]" />
                   )}
                   <span className="truncate">
-                    {tab.title || en.editor.untitledTab}
+                    {isArchive && tab.title === 'Archive'
+                      ? 'Trash'
+                      : tab.title || en.editor.untitledTab}
                   </span>
                 </button>
 
@@ -507,22 +505,64 @@ export function SidebarCurrent({
           !isActiveArchiveRoot &&
           !isActiveCompletedTasks &&
           isTabInArchive(tabs, activeTab.id);
+        const trashHasChildren = tabs.some(
+          (t) => t.parentId === ARCHIVE_TAB_ID,
+        );
 
         return (
           <div className="border-t border-[#E5E7EB] px-3 py-2 flex items-center justify-between gap-2">
             {isActiveInsideArchive ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onRestoreTab(activeTab.id);
+                    onCloseMobile();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[#374151] hover:bg-[#ECEEF2] hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
+                >
+                  <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                  <span>Restore Note</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteTab(activeTab.id);
+                    onCloseMobile();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#ECEEF2] hover:text-[#DC2626] transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                  <span>Delete permanently</span>
+                </button>
+              </>
+            ) : isActiveArchiveRoot ? (
               <button
                 type="button"
                 onClick={() => {
-                  onRestoreTab(activeTab.id);
+                  onDeleteTab(activeTab.id);
                   onCloseMobile();
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium text-[#374151] hover:bg-[#ECEEF2] hover:text-[#1D4ED8] transition-colors whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#ECEEF2] hover:text-[#DC2626] transition-colors whitespace-nowrap"
               >
-                <ArchiveRestore className="h-3.5 w-3.5 shrink-0" />
-                <span>Restore Note</span>
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {trashHasChildren ? 'Empty Trash' : 'Remove empty Trash'}
+                </span>
               </button>
-            ) : !isActiveArchiveRoot && !isActiveCompletedTasks ? (
+            ) : isActiveCompletedTasks ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onDeleteTab(activeTab.id);
+                  onCloseMobile();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#ECEEF2] hover:text-[#DC2626] transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Delete permanently</span>
+              </button>
+            ) : (
               <button
                 type="button"
                 onClick={() => {
@@ -531,26 +571,10 @@ export function SidebarCurrent({
                 }}
                 className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[#4B5563] hover:bg-[#ECEEF2] hover:text-[#111827] transition-colors whitespace-nowrap"
               >
-                <Archive className="h-3.5 w-3.5 shrink-0" />
-                <span>Archive Note</span>
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>{en.nav.deleteTab}</span>
               </button>
-            ) : (
-              <span />
             )}
-
-            <button
-              type="button"
-              onClick={() => {
-                onDeleteTab(activeTab.id);
-                onCloseMobile();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs text-[#6B7280] hover:bg-[#ECEEF2] hover:text-[#DC2626] transition-colors whitespace-nowrap"
-            >
-              <Trash2 className="h-3.5 w-3.5 shrink-0" />
-              <span>
-                {isActiveArchiveRoot ? 'Delete Archive' : en.nav.deleteTab}
-              </span>
-            </button>
           </div>
         );
       })()}
@@ -598,8 +622,6 @@ export function SidebarCurrent({
             {en.nav.clearWorkspace}
           </button>
         </div>
-
-        {variantSwitcher}
       </div>
     </div>
   );

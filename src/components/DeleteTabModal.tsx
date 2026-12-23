@@ -1,18 +1,16 @@
 import { useEffect } from 'react';
-import { AlertTriangle, Archive, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Trash2, X } from 'lucide-react';
 import type { TabDeletionSummary } from '../domain/taskEngine';
 
 interface DeleteTabModalProps {
   summary: TabDeletionSummary | null;
   onCancel: () => void;
-  onArchiveInstead: (tabId: string) => void;
   onConfirmDelete: (tabId: string) => void;
 }
 
 export function DeleteTabModal({
   summary,
   onCancel,
-  onArchiveInstead,
   onConfirmDelete,
 }: DeleteTabModalProps) {
   useEffect(() => {
@@ -29,13 +27,13 @@ export function DeleteTabModal({
 
   if (!summary) return null;
 
-  const canArchiveInstead =
-    !summary.isArchive && !summary.isAlreadyArchived && !summary.isRootDoc;
   const previewSubTabs = summary.subTabTitles.slice(0, 5);
   const extraSubTabCount = Math.max(
     0,
     summary.subTabCount - previewSubTabs.length,
   );
+  const isEmptyingTrash = summary.isArchive && summary.subTabCount > 0;
+  const isRemovingEmptyTrash = summary.isArchive && summary.subTabCount === 0;
 
   return (
     <div
@@ -59,12 +57,18 @@ export function DeleteTabModal({
                 id="delete-tab-heading"
                 className="text-base font-semibold text-[#111827] truncate"
               >
-                Delete &ldquo;{summary.tabTitle}&rdquo;?
+                {isEmptyingTrash
+                  ? 'Empty Trash?'
+                  : isRemovingEmptyTrash
+                    ? 'Remove empty Trash?'
+                    : `Delete “${summary.tabTitle}” permanently?`}
               </h2>
               <p className="mt-0.5 text-xs text-[#6B7280]">
-                {summary.isArchive
-                  ? 'This clears your Archive note and everything stored inside it.'
-                  : 'You can press Undo right after, or move this note to Archive instead.'}
+                {isEmptyingTrash
+                  ? 'This permanently deletes all trashed notes and their local revision history.'
+                  : isRemovingEmptyTrash
+                    ? 'Trash will reappear automatically the next time you delete a note.'
+                    : 'This permanently removes this note and its revision history.'}
               </p>
             </div>
           </div>
@@ -85,8 +89,9 @@ export function DeleteTabModal({
           {summary.subTabCount > 0 ? (
             <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2]/70 p-3 space-y-2">
               <p className="text-xs font-semibold text-[#991B1B]">
-                This will also delete {summary.subTabCount} nested{' '}
-                {summary.subTabCount === 1 ? 'sub-note' : 'sub-notes'}
+                {summary.isArchive
+                  ? `This will permanently delete ${summary.subTabCount} trashed ${summary.subTabCount === 1 ? 'note' : 'notes'}`
+                  : `This will also permanently delete ${summary.subTabCount} nested ${summary.subTabCount === 1 ? 'sub-note' : 'sub-notes'}`}
                 {summary.taskCount > 0
                   ? ` and ${summary.taskCount} ${summary.taskCount === 1 ? 'task' : 'tasks'}`
                   : ''}
@@ -101,21 +106,20 @@ export function DeleteTabModal({
                 {extraSubTabCount > 0 && (
                   <li className="list-none -ml-3 text-[#991B1B] font-medium">
                     and {extraSubTabCount} more{' '}
-                    {extraSubTabCount === 1 ? 'sub-note' : 'sub-notes'}
+                    {extraSubTabCount === 1 ? 'note' : 'notes'}
                   </li>
                 )}
               </ul>
             </div>
           ) : (
             <p className="text-xs leading-relaxed text-[#4B5563]">
-              This note
-              {summary.taskCount > 0
-                ? ` contains ${summary.taskCount} ${summary.taskCount === 1 ? 'task' : 'tasks'} and`
-                : ''}{' '}
-              will be removed from your workspace.
-              {canArchiveInstead
-                ? ' Archiving keeps its content and tasks out of your active views so you can recover them anytime.'
-                : ''}
+              {isRemovingEmptyTrash
+                ? 'There are no deleted notes inside Trash.'
+                : `This note${
+                    summary.taskCount > 0
+                      ? ` contains ${summary.taskCount} ${summary.taskCount === 1 ? 'task' : 'tasks'} and`
+                      : ''
+                  } will be permanently removed from your workspace and local revision log.`}
             </p>
           )}
         </div>
@@ -129,24 +133,19 @@ export function DeleteTabModal({
             Cancel
           </button>
 
-          {canArchiveInstead && (
-            <button
-              type="button"
-              onClick={() => onArchiveInstead(summary.tabId)}
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#D1D5DB] bg-[#F9FAFB] px-3 py-1.5 text-xs font-medium text-[#111827] hover:bg-[#F3F4F6] transition-colors"
-            >
-              <Archive className="h-3.5 w-3.5 text-[#4B5563]" />
-              <span>Move to Archive</span>
-            </button>
-          )}
-
           <button
             type="button"
             onClick={() => onConfirmDelete(summary.tabId)}
             className="inline-flex items-center gap-1.5 rounded-md bg-[#DC2626] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#B91C1C] transition-colors"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span>Delete permanently</span>
+            <span>
+              {isEmptyingTrash
+                ? 'Empty Trash'
+                : isRemovingEmptyTrash
+                  ? 'Remove Trash'
+                  : 'Delete permanently'}
+            </span>
           </button>
         </div>
       </div>

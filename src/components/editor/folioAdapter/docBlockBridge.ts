@@ -4,6 +4,7 @@ import {
   createDefaultTaskHubConfig,
   createId,
 } from '../../../domain/taskEngine';
+import { normalizeOrderedListStyle } from '../../../folio-editor';
 import type {
   BlockMetadata,
   DocBlock,
@@ -154,11 +155,33 @@ export function serializeTiptapInlineToMarkdown(
   return out;
 }
 
+function buildOrderedListAttrs(
+  blk?: DocBlock,
+): Record<string, unknown> | undefined {
+  if (!blk) return undefined;
+  const attrs: Record<string, unknown> = {};
+  if (blk.listStyle && blk.listStyle !== 'decimal') {
+    attrs.listStyle = blk.listStyle;
+  }
+  if (
+    typeof blk.listStart === 'number' &&
+    Number.isFinite(blk.listStart) &&
+    Math.floor(blk.listStart) > 1
+  ) {
+    attrs.start = Math.floor(blk.listStart);
+  }
+  return Object.keys(attrs).length > 0 ? attrs : undefined;
+}
+
 function buildNestedListNode(
   blocks: DocBlock[],
   listType: 'bulletList' | 'orderedList',
 ): JSONContent {
-  const rootList: JSONContent = { type: listType, content: [] };
+  const rootAttrs =
+    listType === 'orderedList' ? buildOrderedListAttrs(blocks[0]) : undefined;
+  const rootList: JSONContent = rootAttrs
+    ? { type: listType, attrs: rootAttrs, content: [] }
+    : { type: listType, content: [] };
   const stack: Array<{ indent: number; list: JSONContent }> = [
     { indent: -1, list: rootList },
   ];
@@ -180,15 +203,24 @@ function buildNestedListNode(
       ],
     };
 
-    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
+    while (stack.length > 1 && stack[stack.length - 1].indent > indent) {
       stack.pop();
     }
 
     const parentEntry = stack[stack.length - 1];
-    if (indent > parentEntry.indent && parentEntry.list.content && parentEntry.list.content.length > 0 && parentEntry.indent >= 0) {
+    if (
+      indent > parentEntry.indent &&
+      parentEntry.list.content &&
+      parentEntry.list.content.length > 0 &&
+      parentEntry.indent >= 0
+    ) {
       const lastItem =
         parentEntry.list.content[parentEntry.list.content.length - 1];
-      const subList: JSONContent = { type: listType, content: [listItem] };
+      const subAttrs =
+        listType === 'orderedList' ? buildOrderedListAttrs(blk) : undefined;
+      const subList: JSONContent = subAttrs
+        ? { type: listType, attrs: subAttrs, content: [listItem] }
+        : { type: listType, content: [listItem] };
       lastItem.content = [...(lastItem.content ?? []), subList];
       stack.push({ indent, list: subList });
     } else if (
@@ -199,7 +231,11 @@ function buildNestedListNode(
     ) {
       const lastItem =
         parentEntry.list.content[parentEntry.list.content.length - 1];
-      const subList: JSONContent = { type: listType, content: [listItem] };
+      const subAttrs =
+        listType === 'orderedList' ? buildOrderedListAttrs(blk) : undefined;
+      const subList: JSONContent = subAttrs
+        ? { type: listType, attrs: subAttrs, content: [listItem] }
+        : { type: listType, content: [listItem] };
       lastItem.content = [...(lastItem.content ?? []), subList];
       stack.push({ indent, list: subList });
     } else {
@@ -235,8 +271,21 @@ export function docBlocksToTiptap(blocks: DocBlock[]): JSONContent {
     if (blk.type === 'bullet' || blk.type === 'numbered') {
       const runType = blk.type;
       const run: DocBlock[] = [];
+      const rootStyle = blk.listStyle ?? 'decimal';
       while (i < blocks.length && blocks[i].type === runType) {
-        run.push(blocks[i]);
+        const candidate = blocks[i];
+        // Start a separate orderedList when a top-level item explicitly changes style or restarts numbering
+        if (
+          runType === 'numbered' &&
+          run.length > 0 &&
+          (candidate.indent ?? 0) === 0 &&
+          ((candidate.listStyle ?? 'decimal') !== rootStyle ||
+            (typeof candidate.listStart === 'number' &&
+              candidate.listStart > 1))
+        ) {
+          break;
+        }
+        run.push(candidate);
         i += 1;
       }
       content.push(
@@ -384,7 +433,14 @@ export function tiptapToDocBlocks(
     }
     const freshId = createId('blk');
     seenIds.add(freshId);
-    return { id: freshId, meta: undefined };
+    // Preserve explicit metadata attached to a brand-new node (e.g. inline #tag),
+    // but strip copied metadata when an existing blockId was duplicated via split.
+    const isDuplicateId = candidate !== null;
+    const freshMeta =
+      !isDuplicateId && rawMeta && typeof rawMeta === 'object'
+        ? (rawMeta as BlockMetadata)
+        : undefined;
+    return { id: freshId, meta: freshMeta };
   };
 
   const flattenList = (
@@ -392,6 +448,18 @@ export function tiptapToDocBlocks(
     blockType: 'bullet' | 'numbered',
     depth: number,
   ) => {
+    const orderedStyle =
+      blockType === 'numbered'
+        ? normalizeOrderedListStyle(listNode.attrs?.listStyle)
+        : 'decimal';
+    const rawStart =
+      blockType === 'numbered' ? Number(listNode.attrs?.start ?? 1) : 1;
+    const orderedStart =
+      Number.isFinite(rawStart) && Math.floor(rawStart) > 1
+        ? Math.floor(rawStart)
+        : undefined;
+    let isFirstItem = true;
+
     for (const item of listNode.content ?? []) {
       if (item.type !== 'listItem') continue;
       const { id, meta } = claimIdAndMeta(
@@ -407,8 +475,17 @@ export function tiptapToDocBlocks(
         text,
         indent: Math.min(4, depth),
       };
+      if (blockType === 'numbered') {
+        if (orderedStyle !== 'decimal') {
+          block.listStyle = orderedStyle;
+        }
+        if (isFirstItem && orderedStart !== undefined) {
+          block.listStart = orderedStart;
+        }
+      }
       if (meta) block.meta = meta;
       out.push(block);
+      isFirstItem = false;
 
       for (const child of children) {
         if (child.type === 'bulletList') {
@@ -418,12 +495,16 @@ export function tiptapToDocBlocks(
         } else if (child !== firstTextBlock && child.type === 'paragraph') {
           const extraText = serializeTiptapInlineToMarkdown(child.content);
           if (extraText) {
-            out.push({
+            const extraBlock: DocBlock = {
               id: createId('blk'),
               type: blockType,
               text: extraText,
               indent: Math.min(4, depth),
-            });
+            };
+            if (blockType === 'numbered' && orderedStyle !== 'decimal') {
+              extraBlock.listStyle = orderedStyle;
+            }
+            out.push(extraBlock);
           }
         }
       }
@@ -613,6 +694,8 @@ export function computeBlocksSignature(blocks: DocBlock[]): string {
       b.meta ?? null,
       b.hubConfig ?? null,
       b.images ?? null,
+      b.listStyle ?? null,
+      b.listStart ?? null,
     ]),
   );
 }

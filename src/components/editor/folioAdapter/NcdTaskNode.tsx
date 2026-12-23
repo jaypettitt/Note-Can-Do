@@ -1,4 +1,5 @@
 import { InputRule, Node, mergeAttributes } from '@tiptap/core';
+import { TextSelection } from '@tiptap/pm/state';
 import {
   NodeViewContent,
   NodeViewWrapper,
@@ -309,6 +310,7 @@ declare module '@tiptap/core' {
 
 export const NcdTaskNode = Node.create({
   name: 'ncdTask',
+  priority: 1000,
   group: 'block',
   content: 'inline*',
   defining: true,
@@ -415,9 +417,10 @@ export const NcdTaskNode = Node.create({
         const { state, commands } = this.editor;
         const { $from, empty } = state.selection;
         if ($from.parent.type.name !== this.name) return false;
-        // Empty task: outdent first if nested, or convert cleanly to a paragraph
+        const curIndent = Number($from.parent.attrs.indent ?? 0);
+
+        // Empty task: outdent first if nested, or convert cleanly to a paragraph (matching bullets)
         if (empty && $from.parent.content.size === 0) {
-          const curIndent = Number($from.parent.attrs.indent ?? 0);
           if (curIndent > 0) {
             return commands.updateAttributes(this.name, {
               indent: curIndent - 1,
@@ -425,18 +428,43 @@ export const NcdTaskNode = Node.create({
           }
           return commands.setParagraph();
         }
-        // Split into a fresh task at the same indent (clearing blockId/checked/meta on the new row)
-        const curIndent = Number($from.parent.attrs.indent ?? 0);
-        return this.editor
-          .chain()
-          .splitBlock()
-          .updateAttributes(this.name, {
-            blockId: null,
-            checked: false,
-            indent: curIndent,
-            blockMeta: null,
-          })
-          .run();
+
+        // Non-empty task: create a fresh unchecked task at the same indent
+        const freshAttrs = {
+          blockId: null,
+          checked: false,
+          indent: curIndent,
+          blockMeta: null,
+        };
+
+        return this.editor.commands.command(({ tr, dispatch }) => {
+          if (!tr.selection.empty) {
+            tr.deleteSelection();
+          }
+          const $pos = tr.selection.$from;
+          if ($pos.parent.type.name !== this.name) return false;
+
+          // At start of a non-empty task: insert an empty task above while preserving original task's ID/meta
+          if ($pos.parentOffset === 0 && $pos.parent.content.size > 0) {
+            const insertPos = $pos.before();
+            const emptyTask = this.type.create(freshAttrs);
+            tr.insert(insertPos, emptyTask);
+            tr.setSelection(
+              TextSelection.near(
+                tr.doc.resolve(insertPos + emptyTask.nodeSize + 1),
+              ),
+            );
+            tr.scrollIntoView();
+            dispatch?.(tr);
+            return true;
+          }
+
+          // Middle or end of task: split explicitly into a new `ncdTask` (never falling back to `paragraph`)
+          tr.split($pos.pos, 1, [{ type: this.type, attrs: freshAttrs }]);
+          tr.scrollIntoView();
+          dispatch?.(tr);
+          return true;
+        });
       },
       Backspace: () => {
         const { state, commands } = this.editor;

@@ -9,25 +9,33 @@ import {
 import {
   ARCHIVE_TAB_ID,
   COMPLETED_TASKS_TAB_ID,
-  archiveCompletedTasksInTab,
   archiveTabInWorkspace,
+  buildNoteHistoryExportJson,
+  clearCompletedTasksInTab,
   collateAllTasks,
   countArchivableCompletedTasks,
   createDefaultTaskHubConfig,
+  ensureArchiveTab,
   getTabDeletionSummary,
   getTasksForEmbeddedHub,
   moveTaskBlockBetweenTabs,
   reconstructTabVersions,
   recordTabEditHistory,
+  recordTabEditHistoryWithOverflow,
   reorderDocBlocks,
   reorderTabTree,
-  restoreArchivedSection,
-  restoreArchivedTaskBlock,
   restoreTabFromArchive,
+  restoreTabToSnapshot,
   restoreTabToVersion,
   saveManualCheckpointOnTab,
   searchWorkspace,
 } from '../taskEngine';
+import {
+  deleteColdRevisionsForTab,
+  loadColdRevisionsForTab,
+  resetColdHistoryMemoryCache,
+  saveColdRevisions,
+} from '../../storage/coldHistoryStore';
 import type { DocBlock, DocTab } from '../../types/doc';
 
 describe('reorderEngine & tabColors', () => {
@@ -370,109 +378,26 @@ describe('archiveEngine, versionHistory & searchEngine', () => {
     expect(restoredFallback.find((t) => t.id === 'shed')?.parentId).toBe('home');
   });
 
-  it('archives completed non-repeating tasks, creates a checkpoint, and restores sections or single tasks', () => {
-    const tabs: DocTab[] = [
+  it('counts completed non-repeating tasks cleanly while ignoring open and repeating tasks', () => {
+    const blocks: DocBlock[] = [
+      { id: 'done1', type: 'task', text: 'Done parent', indent: 0, checked: true },
+      { id: 'done1a', type: 'task', text: 'Done child', indent: 1, checked: true },
+      { id: 'open1', type: 'task', text: 'Still open', indent: 0, checked: false },
       {
-        id: 'home',
-        parentId: null,
-        isRootDoc: true,
-        title: 'Home',
-        order: 0,
-        meta: { tags: [], links: [] },
-        createdAt: '2026-11-25',
-        updatedAt: '2026-11-25',
-        blocks: [
-          { id: 'done1', type: 'task', text: 'Done parent', indent: 0, checked: true },
-          { id: 'done1a', type: 'task', text: 'Done child', indent: 1, checked: true },
-          { id: 'open1', type: 'task', text: 'Still open', indent: 0, checked: false },
-          {
-            id: 'rep1',
-            type: 'task',
-            text: 'Water plants',
-            indent: 0,
-            checked: true,
-            meta: {
-              tags: [],
-              links: [],
-              repeat: { kind: 'weekly' },
-              nextEligibleDate: '2026-12-02',
-            },
-          },
-        ],
+        id: 'rep1',
+        type: 'task',
+        text: 'Water plants',
+        indent: 0,
+        checked: true,
+        meta: {
+          tags: [],
+          links: [],
+          repeat: { kind: 'weekly' },
+          nextEligibleDate: '2026-12-02',
+        },
       },
     ];
-
-    expect(countArchivableCompletedTasks(tabs[0].blocks, '2026-11-25')).toBe(2);
-    const { tabs: nextTabs, archivedCount } = archiveCompletedTasksInTab(
-      tabs,
-      'home',
-      '2026-11-25',
-      '2026-11-25T10:00:00.000Z',
-    );
-    expect(archivedCount).toBe(2);
-    expect(nextTabs.find((t) => t.id === 'home')?.blocks.map((b) => b.id)).toEqual([
-      'open1',
-      'rep1',
-    ]);
-    expect(nextTabs.find((t) => t.id === 'home')?.meta.history).toHaveLength(1);
-
-    const completedTab = nextTabs.find((t) => t.id === COMPLETED_TASKS_TAB_ID)!;
-    expect(completedTab.parentId).toBe(ARCHIVE_TAB_ID);
-    const heading = completedTab.blocks.find(
-      (b) => b.type === 'heading2' && b.text === 'Home · 2026-11-25',
-    )!;
-    expect(heading).toBeDefined();
-
-    // Restore entire section and prune empty heading
-    const batchRestored = restoreArchivedSection(
-      nextTabs,
-      COMPLETED_TASKS_TAB_ID,
-      heading.id,
-      '2026-11-25',
-    );
-    expect(batchRestored.restoredCount).toBe(2);
-    expect(batchRestored.destinationTitle).toBe('Home');
-    expect(batchRestored.tabs.find((t) => t.id === 'home')?.blocks.map((b) => b.id)).toEqual([
-      'open1',
-      'rep1',
-      'done1',
-      'done1a',
-    ]);
-    expect(
-      batchRestored.tabs
-        .find((t) => t.id === COMPLETED_TASKS_TAB_ID)
-        ?.blocks.some((b) => b.id === heading.id),
-    ).toBe(false);
-
-    // Also verify single-task restore leaves sibling archived tasks intact
-    const twoDone: DocTab[] = [
-      {
-        id: 'home',
-        parentId: null,
-        isRootDoc: true,
-        title: 'Home',
-        order: 0,
-        meta: { tags: [], links: [] },
-        createdAt: '2026-12-04',
-        updatedAt: '2026-12-04',
-        blocks: [
-          { id: 'a', type: 'task', text: 'Task A', indent: 0, checked: true },
-          { id: 'b', type: 'task', text: 'Task B', indent: 0, checked: true },
-        ],
-      },
-    ];
-    const archivedTwo = archiveCompletedTasksInTab(twoDone, 'home', '2026-12-04');
-    const single = restoreArchivedTaskBlock(
-      archivedTwo.tabs,
-      COMPLETED_TASKS_TAB_ID,
-      'a',
-      '2026-12-04',
-    );
-    expect(single.restoredCount).toBe(1);
-    expect(single.tabs.find((t) => t.id === 'home')?.blocks.some((b) => b.id === 'a')).toBe(true);
-    const remaining = single.tabs.find((t) => t.id === COMPLETED_TASKS_TAB_ID)!;
-    expect(remaining.blocks.some((b) => b.id === 'a')).toBe(false);
-    expect(remaining.blocks.some((b) => b.id === 'b')).toBe(true);
+    expect(countArchivableCompletedTasks(blocks, '2026-11-25')).toBe(2);
   });
 
   it('reconstructs reverse-delta version history accurately and keeps restores reversible', () => {
@@ -607,5 +532,192 @@ describe('archiveEngine, versionHistory & searchEngine', () => {
     expect(tagSearch.results).toHaveLength(1);
     expect(tagSearch.results[0].blockId).toBe('t1');
     expect(tagSearch.archivedMatchCount).toBe(1);
+  });
+
+  it('names the Trash container Trash and upgrades legacy Archive titles cleanly', () => {
+    const fresh: DocTab[] = [
+      {
+        id: 'home',
+        parentId: null,
+        isRootDoc: true,
+        title: 'Home',
+        order: 0,
+        meta: { tags: [], links: [] },
+        createdAt: '2026-12-20',
+        updatedAt: '2026-12-20',
+        blocks: [],
+      },
+    ];
+    const withTrash = ensureArchiveTab(fresh, '2026-12-20');
+    expect(withTrash.find((t) => t.id === ARCHIVE_TAB_ID)?.title).toBe('Trash');
+
+    const legacy: DocTab[] = [
+      ...fresh,
+      {
+        id: ARCHIVE_TAB_ID,
+        parentId: null,
+        title: 'Archive',
+        order: 1,
+        meta: { tags: [], links: [] },
+        createdAt: '2026-11-01',
+        updatedAt: '2026-11-01',
+        blocks: [],
+      },
+    ];
+    const upgraded = ensureArchiveTab(legacy, '2026-12-20');
+    expect(upgraded.find((t) => t.id === ARCHIVE_TAB_ID)?.title).toBe('Trash');
+  });
+
+  it('clears completed one-off tasks directly into Version History without creating Completed Tasks', () => {
+    const tabs: DocTab[] = [
+      {
+        id: 'case_1',
+        parentId: null,
+        isRootDoc: true,
+        title: 'Case Notes',
+        order: 0,
+        meta: { tags: [], links: [] },
+        createdAt: '2026-12-20',
+        updatedAt: '2026-12-20',
+        blocks: [
+          { id: 'done1', type: 'task', text: 'File affidavit', indent: 0, checked: true },
+          { id: 'done1a', type: 'task', text: 'Notarize exhibit', indent: 1, checked: true },
+          { id: 'open1', type: 'task', text: 'Review brief', indent: 0, checked: false },
+          {
+            id: 'rep1',
+            type: 'task',
+            text: 'Weekly status check',
+            indent: 0,
+            checked: true,
+            meta: {
+              tags: [],
+              links: [],
+              repeat: { kind: 'weekly' },
+              nextEligibleDate: '2026-12-27',
+            },
+          },
+        ],
+      },
+    ];
+
+    const res = clearCompletedTasksInTab(
+      tabs,
+      'case_1',
+      '2026-12-20',
+      '2026-12-20T14:00:00.000Z',
+    );
+    expect(res.clearedCount).toBe(2);
+    expect(res.tabs.some((t) => t.id === COMPLETED_TASKS_TAB_ID)).toBe(false);
+    expect(res.tabs.some((t) => t.id === ARCHIVE_TAB_ID)).toBe(false);
+
+    const updatedNote = res.tabs.find((t) => t.id === 'case_1')!;
+    expect(updatedNote.blocks.map((b) => b.id)).toEqual(['open1', 'rep1']);
+    expect(updatedNote.meta.history).toHaveLength(1);
+    expect(updatedNote.meta.history?.[0].manual).toBe(true);
+    expect(updatedNote.meta.history?.[0].label).toBe('Before clearing 2 completed tasks');
+
+    // Reconstructing the saved checkpoint recovers the cleared tasks verbatim
+    const versions = reconstructTabVersions(updatedNote);
+    expect(versions).toHaveLength(1);
+    expect(versions[0].blocks.map((b) => b.id)).toEqual([
+      'done1',
+      'done1a',
+      'open1',
+      'rep1',
+    ]);
+  });
+
+  it('spills overflowed revisions into self-contained cold snapshots, restores them, and exports full JSON logs', async () => {
+    resetColdHistoryMemoryCache();
+
+    let note: DocTab = {
+      id: 'legal_memo',
+      parentId: null,
+      title: 'Memo v1',
+      order: 0,
+      meta: { tags: [], links: [] },
+      createdAt: '2026-12-20',
+      updatedAt: '2026-12-20',
+      blocks: [{ id: 'p1', type: 'paragraph', text: 'Draft 1 text', indent: 0 }],
+    };
+
+    const edits = [
+      { title: 'Memo v2', text: 'Draft 2 text', ts: '2026-12-20T10:00:00.000Z' },
+      { title: 'Memo v3', text: 'Draft 3 text', ts: '2026-12-20T11:00:00.000Z' },
+      { title: 'Memo v4', text: 'Draft 4 text', ts: '2026-12-20T12:00:00.000Z' },
+    ];
+
+    const spilled: Awaited<ReturnType<typeof loadColdRevisionsForTab>> = [];
+    for (const edit of edits) {
+      const nextBlocks: DocBlock[] = [
+        { id: 'p1', type: 'paragraph', text: edit.text, indent: 0 },
+      ];
+      const { history, overflowed } = recordTabEditHistoryWithOverflow(
+        note,
+        edit.title,
+        nextBlocks,
+        {
+          forceCheckpoint: true,
+          nowIso: edit.ts,
+          maxEntries: 2,
+        },
+      );
+      note = {
+        ...note,
+        title: edit.title,
+        blocks: nextBlocks,
+        meta: { ...note.meta, history },
+      };
+      if (overflowed.length > 0) {
+        await saveColdRevisions(overflowed);
+        spilled.push(...overflowed);
+      }
+    }
+
+    // Hot history stays capped at 2; Draft 1 spilled intact into cold storage
+    expect(note.meta.history).toHaveLength(2);
+    expect(spilled).toHaveLength(1);
+    expect(spilled[0].title).toBe('Memo v1');
+    expect(spilled[0].blocks[0].text).toBe('Draft 1 text');
+
+    const loadedCold = await loadColdRevisionsForTab('legal_memo');
+    expect(loadedCold).toHaveLength(1);
+    expect(loadedCold[0].title).toBe('Memo v1');
+
+    // Audit export includes live note + 2 hot revisions + 1 cold revision
+    const exportParsed = JSON.parse(
+      buildNoteHistoryExportJson(note, loadedCold),
+    ) as {
+      format: string;
+      current: { title: string };
+      revisions: { tier: string; title: string }[];
+    };
+    expect(exportParsed.format).toBe('note-can-do-revision-log');
+    expect(exportParsed.current.title).toBe('Memo v4');
+    expect(exportParsed.revisions).toHaveLength(3);
+    expect(exportParsed.revisions.map((r) => `${r.tier}:${r.title}`)).toEqual([
+      'hot:Memo v3',
+      'hot:Memo v2',
+      'cold:Memo v1',
+    ]);
+
+    // Restoring directly from a cold snapshot works reversibly
+    const restored = restoreTabToSnapshot(
+      note,
+      {
+        title: loadedCold[0].title,
+        blocks: loadedCold[0].blocks,
+        timestamp: loadedCold[0].timestamp,
+      },
+      '2026-12-20T13:00:00.000Z',
+    );
+    expect(restored.tab.title).toBe('Memo v1');
+    expect(restored.tab.blocks[0].text).toBe('Draft 1 text');
+    const latestAfterRestore = reconstructTabVersions(restored.tab)[0];
+    expect(latestAfterRestore.title).toBe('Memo v4');
+
+    // Permanent cleanup removes cold revisions for the deleted note
+    await deleteColdRevisionsForTab('legal_memo');
+    expect(await loadColdRevisionsForTab('legal_memo')).toHaveLength(0);
   });
 });

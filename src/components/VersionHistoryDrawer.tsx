@@ -1,20 +1,29 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   BookmarkPlus,
   CheckSquare,
+  Download,
   History,
   RotateCcw,
   Square,
   X,
 } from 'lucide-react';
-import { reconstructTabVersions } from '../domain/taskEngine';
+import { triggerFileDownload } from '../domain/portability';
+import {
+  useNoteRevisionHistory,
+  type HistoryRetentionMode,
+  type TimelineRevision,
+} from '../hooks/useNoteRevisionHistory';
 import { formatLocaleDateTime } from '../i18n/en';
 import type { DocBlock, DocTab } from '../types/doc';
 
 interface VersionHistoryDrawerProps {
   tab: DocTab | null;
   onSaveCheckpoint: (tabId: string, label?: string) => void;
-  onRestoreVersion: (tabId: string, versionId: string) => void;
+  onRestoreSnapshot: (
+    tabId: string,
+    snapshot: { title: string; blocks: DocBlock[]; timestamp: string },
+  ) => void;
   onClose: () => void;
 }
 
@@ -122,26 +131,33 @@ function PreviewBlock({ block }: { block: DocBlock }) {
     return <div className="h-3" />;
   }
 
-  return <p className="py-0.5 text-sm leading-relaxed text-slate-700">{block.text}</p>;
+  return (
+    <p className="py-0.5 text-sm leading-relaxed text-slate-700">
+      {block.text}
+    </p>
+  );
 }
 
 export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
   tab,
   onSaveCheckpoint,
-  onRestoreVersion,
+  onRestoreSnapshot,
   onClose,
 }) => {
   const [selectedId, setSelectedId] = useState<'current' | string>('current');
   const [checkpointLabel, setCheckpointLabel] = useState('');
-
-  const versions = useMemo(
-    () => (tab ? reconstructTabVersions(tab) : []),
-    [tab],
-  );
+  const {
+    hotVersions,
+    coldVersions,
+    allVersions,
+    retentionMode,
+    setRetentionMode,
+    buildExportJson,
+  } = useNoteRevisionHistory(tab);
 
   useEffect(() => {
     if (!tab) return;
-    setSelectedId(versions.length > 0 ? versions[0].entry.id : 'current');
+    setSelectedId(hotVersions.length > 0 ? hotVersions[0].id : 'current');
   }, [tab?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -161,7 +177,7 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
   const selectedVersion =
     selectedId === 'current'
       ? null
-      : versions.find((v) => v.entry.id === selectedId) ?? null;
+      : allVersions.find((v) => v.id === selectedId) ?? null;
 
   const previewTitle = selectedVersion ? selectedVersion.title : tab.title;
   const previewBlocks = selectedVersion ? selectedVersion.blocks : tab.blocks;
@@ -175,8 +191,67 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
 
   const handleRestore = () => {
     if (!selectedVersion) return;
-    onRestoreVersion(tab.id, selectedVersion.entry.id);
+    onRestoreSnapshot(tab.id, {
+      title: selectedVersion.title,
+      blocks: selectedVersion.blocks,
+      timestamp: selectedVersion.timestamp,
+    });
     onClose();
+  };
+
+  const handleExportHistory = () => {
+    const json = buildExportJson();
+    if (!json) return;
+    const slug =
+      (tab.title || 'untitled')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)/g, '') || 'note';
+    triggerFileDownload(
+      `${slug}-history.json`,
+      json,
+      'application/json;charset=utf-8',
+    );
+  };
+
+  const renderVersionRow = (ver: TimelineRevision) => {
+    const isActive = selectedId === ver.id;
+    return (
+      <button
+        key={ver.id}
+        type="button"
+        onClick={() => setSelectedId(ver.id)}
+        className={`w-full rounded px-3 py-2 text-left transition-colors ${
+          isActive
+            ? 'bg-slate-100 text-slate-900'
+            : 'text-slate-700 hover:bg-slate-50'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium font-mono tabular-nums text-slate-800">
+            {formatLocaleDateTime(ver.timestamp)}
+          </span>
+          {ver.manual && (
+            <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
+              Saved
+            </span>
+          )}
+        </div>
+        {ver.label && (
+          <p className="mt-0.5 truncate text-xs text-slate-600">{ver.label}</p>
+        )}
+        <p className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
+          {ver.blocks.length} {ver.blocks.length === 1 ? 'block' : 'blocks'}
+          {ver.changedBlockCount > 0 && (
+            <>
+              {' · '}
+              {ver.changedBlockCount}{' '}
+              {ver.changedBlockCount === 1 ? 'change' : 'changes'}
+            </>
+          )}
+        </p>
+      </button>
+    );
   };
 
   return (
@@ -201,7 +276,7 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
               </h2>
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
-              Stored compactly inside this note as reverse deltas — works offline, in JSON backups, Drive, and Cloud Sync.
+              Recent edits stay synced inside this note; older revisions spill into local archive storage automatically so nothing is silently purged.
             </p>
           </div>
           <button
@@ -223,7 +298,7 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
             type="text"
             value={checkpointLabel}
             onChange={(e) => setCheckpointLabel(e.target.value)}
-            placeholder="Optional checkpoint label (e.g. Before sprint review)..."
+            placeholder="Optional checkpoint label (e.g. Before filing draft)..."
             maxLength={120}
             className="min-w-[200px] flex-1 rounded border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-slate-400 focus:outline-none"
           />
@@ -235,6 +310,34 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
             Save checkpoint
           </button>
         </form>
+
+        {/* Retention & Audit Export strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-2 text-xs text-slate-600">
+          <label className="inline-flex items-center gap-2">
+            <span className="text-slate-500">Retention</span>
+            <select
+              value={retentionMode}
+              onChange={(e) =>
+                setRetentionMode(e.target.value as HistoryRetentionMode)
+              }
+              aria-label="Revision retention policy"
+              className="rounded border border-slate-200 bg-white px-2 py-1 text-xs text-slate-800 focus:border-slate-400 focus:outline-none"
+            >
+              <option value="keep-all">Keep all revisions (local archive)</option>
+              <option value="hot-only">Last 25 only</option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            onClick={handleExportHistory}
+            title="Download a self-contained JSON audit log of the live note and all saved revisions"
+            className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:border-slate-300 hover:bg-slate-50 whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5 text-slate-500" />
+            <span>Export history (.json)</span>
+          </button>
+        </div>
 
         {/* Split timeline + read-only preview */}
         <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
@@ -262,53 +365,28 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
                 </p>
               </button>
 
-              {versions.length === 0 ? (
+              {allVersions.length === 0 ? (
                 <div className="px-3 py-6 text-xs text-slate-400 leading-relaxed">
-                  No saved revisions yet. Revisions are captured automatically as you edit over time, before archiving tasks or resetting checklists, or whenever you click Save checkpoint.
+                  No saved revisions yet. Revisions are captured automatically as you edit over time, before clearing completed tasks or resetting checklists, or whenever you click Save checkpoint.
                 </div>
               ) : (
-                versions.map((ver) => {
-                  const isActive = selectedId === ver.entry.id;
-                  return (
-                    <button
-                      key={ver.entry.id}
-                      type="button"
-                      onClick={() => setSelectedId(ver.entry.id)}
-                      className={`w-full rounded px-3 py-2 text-left transition-colors ${
-                        isActive
-                          ? 'bg-slate-100 text-slate-900'
-                          : 'text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium font-mono tabular-nums text-slate-800">
-                          {formatLocaleDateTime(ver.entry.timestamp)}
+                <>
+                  {hotVersions.map(renderVersionRow)}
+
+                  {coldVersions.length > 0 && (
+                    <div className="pt-2">
+                      <div className="flex items-center justify-between px-3 py-1.5 text-[11px] font-medium text-slate-400 border-t border-slate-100">
+                        <span>Archived locally</span>
+                        <span className="font-mono tabular-nums">
+                          {coldVersions.length}
                         </span>
-                        {ver.entry.manual && (
-                          <span className="text-[10px] font-medium uppercase tracking-wider text-slate-500">
-                            Saved
-                          </span>
-                        )}
                       </div>
-                      {ver.entry.label && (
-                        <p className="mt-0.5 truncate text-xs text-slate-600">
-                          {ver.entry.label}
-                        </p>
-                      )}
-                      <p className="mt-0.5 text-[11px] text-slate-400 tabular-nums">
-                        {ver.blocks.length}{' '}
-                        {ver.blocks.length === 1 ? 'block' : 'blocks'}
-                        {ver.changedBlockCount > 0 && (
-                          <>
-                            {' · '}
-                            {ver.changedBlockCount}{' '}
-                            {ver.changedBlockCount === 1 ? 'change' : 'changes'}
-                          </>
-                        )}
-                      </p>
-                    </button>
-                  );
-                })
+                      <div className="space-y-0.5">
+                        {coldVersions.map(renderVersionRow)}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -319,9 +397,11 @@ export const VersionHistoryDrawer: React.FC<VersionHistoryDrawerProps> = ({
               <div className="text-xs text-slate-500">
                 {selectedVersion ? (
                   <span>
-                    Previewing revision from{' '}
+                    {selectedVersion.tier === 'cold'
+                      ? 'Previewing archived revision from '
+                      : 'Previewing revision from '}
                     <span className="font-mono text-slate-700 tabular-nums">
-                      {formatLocaleDateTime(selectedVersion.entry.timestamp)}
+                      {formatLocaleDateTime(selectedVersion.timestamp)}
                     </span>
                   </span>
                 ) : (

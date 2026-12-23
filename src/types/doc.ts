@@ -19,6 +19,14 @@ export interface DocGalleryImage {
   aspectRatio: number;
 }
 
+export type OrderedListStyle =
+  | 'decimal'
+  | 'lower-alpha'
+  | 'paren-lower-alpha'
+  | 'lower-roman'
+  | 'upper-alpha'
+  | 'legal';
+
 export type TaskSortMode = 'salience' | 'tag-count' | 'tab-order';
 
 export type TaskHubScope = 'branch' | 'children' | 'workspace';
@@ -88,6 +96,10 @@ export interface DocBlock {
   hubConfig?: TaskHubConfig;
   /** Justified image gallery payload used when type === 'image-gallery' */
   images?: DocGalleryImage[];
+  /** Numbering style used when type === 'numbered' (omitted for default decimal) */
+  listStyle?: OrderedListStyle;
+  /** Custom starting number (> 1) on the first item of a numbered list */
+  listStart?: number;
 }
 
 /**

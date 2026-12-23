@@ -10,7 +10,11 @@ interface RelatedTasksSectionProps {
   relatedTasks: CollatedTask[];
   expanded: boolean;
   onToggleExpanded: () => void;
-  onToggleTask: (tabId: string, blockId: string) => void;
+  onToggleTask: (
+    tabId: string,
+    blockId: string,
+    source?: 'inline' | 'hub',
+  ) => void;
   onJumpToTab: (tabId: string) => void;
   onJumpToBlock: (tabId: string, blockId: string) => void;
 }
@@ -65,7 +69,9 @@ export function RelatedTasksSection({
                     role="checkbox"
                     aria-checked={task.checked}
                     aria-label={`Toggle related task: ${task.text}`}
-                    onClick={() => onToggleTask(task.tabId, task.blockId)}
+                    onClick={() =>
+                      onToggleTask(task.tabId, task.blockId, 'hub')
+                    }
                     className={`mt-0.5 flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[4px] border transition-colors ${
                       task.checked
                         ? 'border-[#16A34A] bg-[#16A34A] text-white'

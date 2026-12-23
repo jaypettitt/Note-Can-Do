@@ -1,6 +1,12 @@
 import { Schema } from '@tiptap/pm/model';
+import { EditorState } from '@tiptap/pm/state';
 import { marked } from 'marked';
 import { describe, expect, it } from 'vitest';
+import {
+  buildOrderedListHtmlAttributes,
+  normalizeOrderedListStyle,
+  parseOrderedListStyleFromElement,
+} from '../fancyOrderedList';
 import {
   type ImageStorageAdapter,
   createLocalImageStore,
@@ -15,6 +21,11 @@ import {
   sanitizeImageSrc,
   sanitizeLinkUrl,
 } from '../sanitize';
+import {
+  buildSurfaceClickTransaction,
+  classifySurfaceClickZone,
+  shouldAppendTrailingParagraph,
+} from '../surfaceClick';
 import { countMultilingualWords } from '../wordCount';
 
 describe('sanitizeLinkUrl', () => {
@@ -252,3 +263,147 @@ describe('pluggable ImageStorageAdapter', () => {
     );
   });
 });
+
+describe('surface click-anywhere-to-edit helpers', () => {
+  const schema = new Schema({
+    nodes: {
+      doc: { content: 'block+' },
+      paragraph: { group: 'block', content: 'inline*' },
+      codeBlock: { group: 'block', content: 'text*', code: true },
+      horizontalRule: { group: 'block', atom: true },
+      imageGallery: {
+        group: 'block',
+        atom: true,
+        attrs: { images: { default: [] } },
+      },
+      text: { group: 'inline' },
+    },
+  });
+
+  it('classifies above, beside, and below click zones relative to content bounds', () => {
+    const bounds = { top: 40, bottom: 200 };
+    expect(classifySurfaceClickZone(20, bounds)).toBe('above');
+    expect(classifySurfaceClickZone(120, bounds)).toBe('beside');
+    expect(classifySurfaceClickZone(240, bounds)).toBe('below');
+  });
+
+  it('focuses at the end of an empty or normal trailing paragraph without adding blank lines', () => {
+    const emptyDoc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(),
+    ]);
+    const emptyState = EditorState.create({ doc: emptyDoc, schema });
+    const emptyTr = buildSurfaceClickTransaction(emptyState, 'below');
+    expect(emptyTr.docChanged).toBe(false);
+    expect(emptyTr.selection.from).toBe(1);
+
+    const populatedDoc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(null, schema.text('Hello world')),
+    ]);
+    const populatedState = EditorState.create({ doc: populatedDoc, schema });
+    const belowTr = buildSurfaceClickTransaction(populatedState, 'below');
+    expect(belowTr.docChanged).toBe(false);
+    expect(belowTr.selection.from).toBe(12);
+
+    const aboveTr = buildSurfaceClickTransaction(populatedState, 'above');
+    expect(aboveTr.docChanged).toBe(false);
+    expect(aboveTr.selection.from).toBe(1);
+  });
+
+  it('appends a fresh empty paragraph when clicking below a trailing image collage, divider, or code block', () => {
+    const trailingNodes = [
+      schema.nodes.imageGallery.create({ images: [] }),
+      schema.nodes.horizontalRule.create(),
+      schema.nodes.codeBlock.create(null, schema.text('const x = 1;')),
+    ];
+
+    for (const trailingNode of trailingNodes) {
+      const doc = schema.nodes.doc.create(null, [trailingNode]);
+      const state = EditorState.create({ doc, schema });
+      expect(shouldAppendTrailingParagraph(state)).toBe(true);
+
+      const tr = buildSurfaceClickTransaction(state, 'below');
+      expect(tr.docChanged).toBe(true);
+      expect(tr.doc.childCount).toBe(2);
+      expect(tr.doc.lastChild?.type.name).toBe('paragraph');
+      expect(tr.selection.from).toBe(tr.doc.content.size - 1);
+
+      // Clicking below a second time now lands in that empty paragraph without adding another
+      const nextState = state.apply(tr);
+      expect(shouldAppendTrailingParagraph(nextState)).toBe(false);
+      const secondTr = buildSurfaceClickTransaction(nextState, 'below');
+      expect(secondTr.docChanged).toBe(false);
+      expect(secondTr.doc.childCount).toBe(2);
+    }
+  });
+
+  it('places the cursor at the resolved position when clicking in the horizontal margin beside a line', () => {
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.paragraph.create(null, schema.text('First line')),
+      schema.nodes.paragraph.create(null, schema.text('Second line')),
+    ]);
+    const state = EditorState.create({ doc, schema });
+    const tr = buildSurfaceClickTransaction(state, 'beside', 13, 1);
+    expect(tr.docChanged).toBe(false);
+    expect(tr.selection.from).toBe(13);
+  });
+});
+
+describe('FancyOrderedList style helpers', () => {
+  it('normalizes known styles, standard HTML <ol type> values, and CSS aliases safely', () => {
+    expect(normalizeOrderedListStyle('decimal')).toBe('decimal');
+    expect(normalizeOrderedListStyle('a')).toBe('lower-alpha');
+    expect(normalizeOrderedListStyle('A')).toBe('upper-alpha');
+    expect(normalizeOrderedListStyle('i')).toBe('lower-roman');
+    expect(normalizeOrderedListStyle('lower-latin')).toBe('lower-alpha');
+    expect(normalizeOrderedListStyle('upper-latin')).toBe('upper-alpha');
+    expect(normalizeOrderedListStyle('paren-lower-alpha')).toBe(
+      'paren-lower-alpha'
+    );
+    expect(normalizeOrderedListStyle('legal')).toBe('legal');
+    expect(normalizeOrderedListStyle('unknown-style')).toBe('decimal');
+    expect(normalizeOrderedListStyle(null)).toBe('decimal');
+  });
+
+  it('emits no extra attributes for default decimal lists and semantic HTML + CSS vars for fancy styles', () => {
+    expect(buildOrderedListHtmlAttributes('decimal', 1)).toEqual({});
+    expect(buildOrderedListHtmlAttributes('lower-alpha', 1)).toEqual({
+      'data-list-style': 'lower-alpha',
+      type: 'a',
+    });
+    expect(buildOrderedListHtmlAttributes('lower-roman', 1)).toEqual({
+      'data-list-style': 'lower-roman',
+      type: 'i',
+    });
+    expect(buildOrderedListHtmlAttributes('paren-lower-alpha', 3)).toEqual({
+      'data-list-style': 'paren-lower-alpha',
+      style: '--folio-list-start-offset: 2',
+    });
+    expect(buildOrderedListHtmlAttributes('legal', 4)).toEqual({
+      'data-list-style': 'legal',
+      style: '--folio-list-start-offset: 3',
+    });
+  });
+
+  it('parses ordered list styles from data-list-style, HTML type, and inline style attributes', () => {
+    const fakeEl = (attrs: Record<string, string>, listStyleType = '') =>
+      ({
+        getAttribute: (k: string) => attrs[k] ?? null,
+        style: { listStyleType },
+      }) as unknown as HTMLElement;
+
+    expect(
+      parseOrderedListStyleFromElement(fakeEl({ 'data-list-style': 'legal' }))
+    ).toBe('legal');
+    expect(parseOrderedListStyleFromElement(fakeEl({ type: 'a' }))).toBe(
+      'lower-alpha'
+    );
+    expect(parseOrderedListStyleFromElement(fakeEl({ type: 'i' }))).toBe(
+      'lower-roman'
+    );
+    expect(
+      parseOrderedListStyleFromElement(fakeEl({}, 'upper-alpha'))
+    ).toBe('upper-alpha');
+    expect(parseOrderedListStyleFromElement(fakeEl({}))).toBe('decimal');
+  });
+});
+

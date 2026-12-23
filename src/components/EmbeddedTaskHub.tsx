@@ -45,7 +45,11 @@ interface EmbeddedTaskHubProps {
   onRenameHub: (nextTitle: string) => void;
   onUpdateConfig: (patch: Partial<TaskHubConfig>) => void;
   onRemoveHub: () => void;
-  onToggleTask: (tabId: string, blockId: string) => void;
+  onToggleTask: (
+    tabId: string,
+    blockId: string,
+    source?: 'inline' | 'hub',
+  ) => void;
   onTogglePinTask: (tabId: string, blockId: string) => void;
   onOpenBlockMeta: (tabId: string, blockId: string) => void;
   onJumpToTab: (tabId: string) => void;
@@ -156,7 +160,7 @@ export function EmbeddedTaskHub({
             onChange={(e) => onRenameHub(e.target.value)}
             placeholder={en.hub.defaultTitle}
             aria-label="Task Hub section title"
-            className="w-full bg-transparent font-display text-sm font-semibold text-[#111827] placeholder:text-[#9CA3AF] focus:outline-none"
+            className="w-full select-text rounded bg-transparent px-1 -mx-1 py-0.5 font-display text-sm font-semibold text-[#111827] placeholder:text-[#9CA3AF] hover:bg-[#F3F4F6]/80 focus:bg-[#FFFFFF] focus:outline-none focus:ring-1 focus:ring-[#93C5FD] transition-colors"
           />
           <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-xs text-[#6B7280]">
             <span>{scopeLabel}</span>
@@ -402,7 +406,9 @@ export function EmbeddedTaskHub({
                     role="checkbox"
                     aria-checked={task.checked}
                     aria-label={`Toggle task: ${task.text}`}
-                    onClick={() => onToggleTask(task.tabId, task.blockId)}
+                    onClick={() =>
+                      onToggleTask(task.tabId, task.blockId, 'hub')
+                    }
                     className={`mt-0.5 flex h-[17px] w-[17px] shrink-0 items-center justify-center rounded-[4px] border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1D4ED8] ${
                       task.checked
                         ? 'border-[#16A34A] bg-[#16A34A] text-white'
